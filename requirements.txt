@@ -1,4 +1,4 @@
-# pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 flash-attn==2.7.3
 rembg
 numpy
@@ -27,4 +27,5 @@ diffusers==0.34.0
 jupyter-client==7.4.9
 ipykernel==6.29.5
 # kaolin==0.18.0 -f https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.8.0_cu129.html
+# 目前kaolin最高只支持torch2.8.0
 # bpy==4.0.0 --extra-index-url https://download.blender.org/pypi/
