@@ -1,0 +1,192 @@
+"""
+Step 3: Batch 3D editing for all models in Edit3D-Bench.
+
+Usage:
+    python batch_step3_edit.py \
+        --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
+        --output_dir /cache/wangxinxing/data/temp/vox_hammer_predictions \
+        --render_cache /cache/wangxinxing/data/temp/renders \
+        [--dataset GSO]
+        [--skip_existing]
+"""
+
+import os
+import json
+import random
+import argparse
+import traceback
+
+import numpy as np
+import torch
+
+from inference import run_voxel_masking, run_3d_editing
+from trellis.pipelines import TrellisImageTo3DPipeline
+
+
+SHARED_FILES = ["transforms.json", "mesh.ply", "voxels.ply"]
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def setup_prompt_render_dir(shared_render_dir: str, prompt_render_dir: str):
+    """
+    Create a per-prompt render dir that symlinks shared files from the object-level render dir.
+    Only transforms.json, mesh.ply, voxels.ply are shared; features.npz may also be reused.
+    """
+    os.makedirs(prompt_render_dir, exist_ok=True)
+    for fname in SHARED_FILES + ["features.npz"]:
+        src = os.path.join(shared_render_dir, fname)
+        dst = os.path.join(prompt_render_dir, fname)
+        if os.path.exists(src) and not os.path.exists(dst):
+            os.symlink(os.path.abspath(src), dst)
+
+
+def run_batch_edit(
+    gt_root: str,
+    output_dir: str,
+    render_cache: str,
+    dataset_filter: str | None,
+    skip_existing: bool,
+    pipeline,
+    seed: int = 42,
+):
+    metadata_path = os.path.join(gt_root, "metadata.json")
+    with open(metadata_path) as f:
+        metadata = json.load(f)
+
+    if dataset_filter:
+        metadata = [m for m in metadata if m["dataset"] == dataset_filter]
+
+    total = len(metadata) * 3
+    done = 0
+    failed = []
+
+    print(f"Total editing tasks: {total} ({len(metadata)} objects × 3 prompts)")
+
+    for entry in metadata:
+        dataset = entry["dataset"]
+        object_name = entry["source_model"]
+        source_prompt = entry.get("source_prompt", "")
+
+        shared_render_dir = os.path.join(render_cache, dataset, object_name)
+        features_path = os.path.join(shared_render_dir, "features.npz")
+        if not os.path.exists(features_path):
+            print(f"[SKIP] features not found (run step1+step2 first): {shared_render_dir}")
+            for i in range(1, 4):
+                failed.append(f"{dataset}/{object_name}/prompt_{i}")
+            continue
+
+        for prompt_idx in range(1, 4):
+            prompt_key = f"prompt_{prompt_idx}"
+            target_prompt = entry.get(prompt_key, "")
+
+            prompt_dir_gt = os.path.join(gt_root, dataset, object_name, prompt_key)
+            mask_glb = os.path.join(prompt_dir_gt, "3d_edit_region.glb")
+            image_dir = prompt_dir_gt
+
+            output_glb = os.path.join(output_dir, dataset, object_name, prompt_key, "edit.glb")
+
+            if skip_existing and os.path.exists(output_glb):
+                print(f"[SKIP] already exists: {output_glb}")
+                done += 1
+                continue
+
+            if not os.path.exists(mask_glb):
+                print(f"[SKIP] mask not found: {mask_glb}")
+                continue
+
+            os.makedirs(os.path.dirname(output_glb), exist_ok=True)
+
+            prompt_render_dir = os.path.join(render_cache, dataset, object_name, prompt_key)
+            setup_prompt_render_dir(shared_render_dir, prompt_render_dir)
+
+            print(f"\n[{done+1}/{total}] {dataset}/{object_name}/{prompt_key}")
+            print(f"  target_prompt: {target_prompt}")
+
+            try:
+                run_voxel_masking(mask_glb, prompt_render_dir)
+                set_seed(seed + hash(f"{dataset}/{object_name}/{prompt_key}") % (2**31))
+                run_3d_editing(
+                    pipeline=pipeline,
+                    render_dir=prompt_render_dir,
+                    output_path=output_glb,
+                    image_dir=image_dir,
+                    is_text=False,
+                    source_prompt=source_prompt,
+                    target_prompt=target_prompt,
+                )
+                done += 1
+                print(f"  -> saved: {output_glb}")
+            except Exception as e:
+                print(f"[ERROR] {dataset}/{object_name}/{prompt_key}: {e}")
+                traceback.print_exc()
+                failed.append(f"{dataset}/{object_name}/{prompt_key}")
+
+    print(f"\n{'='*60}")
+    print(f"Step 3 done. Success: {done}/{total}, Failed: {len(failed)}")
+    if failed:
+        print("Failed tasks:")
+        for f in failed:
+            print(f"  {f}")
+
+    if failed:
+        failed_log = os.path.join(output_dir, "failed.txt")
+        os.makedirs(output_dir, exist_ok=True)
+        with open(failed_log, "w") as fp:
+            fp.write("\n".join(failed))
+        print(f"Failed list saved to: {failed_log}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Step 3: Batch 3D editing for Edit3D-Bench")
+    parser.add_argument(
+        "--gt_root",
+        type=str,
+        default="/cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="/cache/wangxinxing/data/temp/vox_hammer_predictions",
+    )
+    parser.add_argument(
+        "--render_cache",
+        type=str,
+        default="/cache/wangxinxing/data/temp/renders",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        choices=["GSO", "PartObjaverse-Tiny"],
+    )
+    parser.add_argument("--skip_existing", action="store_true", default=True)
+    parser.add_argument("--no_skip_existing", dest="skip_existing", action="store_false")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    set_seed(args.seed)
+
+    print("Loading pipeline...")
+    pipeline = TrellisImageTo3DPipeline.from_pretrained("microsoft/TRELLIS-image-large")
+    pipeline.cuda()
+    print("Pipeline loaded.")
+
+    run_batch_edit(
+        gt_root=args.gt_root,
+        output_dir=args.output_dir,
+        render_cache=args.render_cache,
+        dataset_filter=args.dataset,
+        skip_existing=args.skip_existing,
+        pipeline=pipeline,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()
