@@ -741,7 +741,7 @@ def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, s
 # 主编辑函数 —— 论文 Figure 3 所示的完整 VoxHammer 流程
 ##############################################################################
 
-def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_prompt, target_prompt, skip_step=0, re_init=False, cfg=[5.0, 6.0, 0.0, 0.0]):
+def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_prompt, target_prompt, skip_step=0, re_init=False, cfg=[5.0, 6.0, 0.0, 0.0], coord_match="elementwise"):
     """VoxHammer 3D编辑主流程。
     
     Args:
@@ -753,6 +753,8 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
         skip_step: 跳过的初始步数（用于加速）
         re_init: 是否重初始化噪声（消融实验选项）
         cfg: [ST反转CFG, ST去噪CFG, SLAT反转CFG, SLAT去噪CFG]
+        coord_match: 坐标匹配方式，"1d" 使用1D整数索引行级匹配（正确），
+                     "elementwise" 使用逐元素 torch.isin + all(dim=1)（有bug，仅供对比）
     """
 
     # ===== Step 0: 动态注入 forward 函数 =====
@@ -801,8 +803,38 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
         cond_src = pipeline.get_cond([source_prompt])
         cond_tgt = pipeline.get_cond([target_prompt])
     # 计算保留区域坐标: 全部体素 - 待删除体素
+    # 注意: torch.isin 是逐元素检查，需将3D坐标编码为1D整数索引做行级别匹配
+    
     coords_delete = ply_to_coords(ply_delete_path)
-    coords_preserve = coords_src[~torch.isin(coords_src, coords_delete).all(dim=1)]
+
+    if coord_match == "1d":
+        coords_delete_1d = coords_delete[:, 0].long() * 64 * 64 + coords_delete[:, 1].long() * 64 + coords_delete[:, 2].long()
+        coords_src_1d   = coords_src[:, 0].long() * 64 * 64   + coords_src[:, 1].long() * 64   + coords_src[:, 2].long()
+        coords_preserve = coords_src[~torch.isin(coords_src_1d, coords_delete_1d)]
+    elif coord_match == "elementwise":
+        coords_preserve = coords_src[~torch.isin(coords_src, coords_delete).all(dim=1)]
+    else:
+        raise ValueError(f"coord_match 必须为 '1d' 或 'elementwise'，收到: {coord_match!r}")
+
+    # DEBUG: 保存坐标供可视化（设置环境变量 VOXHAMMER_DEBUG_COORDS=1 启用）
+    if os.environ.get("VOXHAMMER_DEBUG_COORDS"):
+        debug_dir = os.path.join(render_dir, "debug_coords")
+        os.makedirs(debug_dir, exist_ok=True)
+
+        dbg_delete_1d = coords_delete[:, 0].long() * 64 * 64 + coords_delete[:, 1].long() * 64 + coords_delete[:, 2].long()
+        dbg_src_1d    = coords_src[:, 0].long() * 64 * 64   + coords_src[:, 1].long() * 64   + coords_src[:, 2].long()
+        dbg_preserve_1d          = coords_src[~torch.isin(dbg_src_1d, dbg_delete_1d)]
+        dbg_preserve_elementwise = coords_src[~torch.isin(coords_src, coords_delete).all(dim=1)]
+
+        np.save(os.path.join(debug_dir, "coords_src.npy"),                    coords_src.cpu().numpy())
+        np.save(os.path.join(debug_dir, "coords_delete.npy"),                 coords_delete.cpu().numpy())
+        np.save(os.path.join(debug_dir, "coords_preserve_1d.npy"),            dbg_preserve_1d.cpu().numpy())
+        np.save(os.path.join(debug_dir, "coords_preserve_elementwise.npy"),   dbg_preserve_elementwise.cpu().numpy())
+        print(f"[DEBUG] coords saved → {debug_dir}")
+        print(f"  coords_src:                    {len(coords_src):5d} voxels")
+        print(f"  coords_delete:                 {len(coords_delete):5d} voxels")
+        print(f"  coords_preserve (1d):          {len(dbg_preserve_1d):5d} voxels")
+        print(f"  coords_preserve (elementwise): {len(dbg_preserve_elementwise):5d} voxels")
 
     # ===== Step 2: ST阶段 —— 反转 + 编辑 =====
     voxel_mask, ss_latent_mask, ss_self_kv_mask, cross_kv_mask = ply_to_ss_mask(coords_preserve, pre_mask)
@@ -824,6 +856,7 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
     assets_tgt = pipeline.decode_slat(slat_tgt, ["gaussian", "mesh"])
     torch.set_grad_enabled(True)
     glb_tgt = postprocessing_utils.to_glb(assets_tgt["gaussian"][0], assets_tgt["mesh"][0], simplify=0.95, texture_size=1024)
+    torch.set_grad_enabled(False)
     glb_tgt.export(output_path)
 
 if __name__ == "__main__":

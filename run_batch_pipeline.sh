@@ -16,11 +16,12 @@ set -e
 
 # ---------- defaults ----------
 GT_ROOT="/cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data"
-OUTPUT_DIR="/cache/wangxinxing/data/temp/vox_hammer_predictions"
+OUTPUT_DIR="/cache/wangxinxing/data/temp/vox_hammer_predictions_isingbug"
 RENDER_CACHE="/cache/wangxinxing/data/temp/renders"
 DATASET=""
 SEED=42
 SKIP_FLAG="--skip_existing"
+NO_SKIP_FLAG="--no_skip_existing"
 
 # ---------- parse args ----------
 while [[ $# -gt 0 ]]; do
@@ -81,13 +82,14 @@ echo "[Pipeline] STEP 2/3 - Feature extraction complete."
 echo ""
 echo "[Pipeline] STEP 3/3 - Batch 3D Editing"
 echo "--------------------------------------------------------"
-VOXHAMMER_DEBUG_COORDS=1 python batch_step3_edit.py \
+# VOXHAMMER_DEBUG_COORDS=1 
+python batch_step3_edit.py \
     --gt_root "$GT_ROOT" \
     --output_dir "$OUTPUT_DIR" \
     --render_cache "$RENDER_CACHE" \
     --seed "$SEED" \
     $DATASET_ARG \
-    $SKIP_FLAG
+    $SKIP_FLAG 
 
 echo ""
 echo "[Pipeline] STEP 3/3 - Editing complete."
@@ -98,5 +100,5 @@ echo "  Results saved to: $OUTPUT_DIR"
 echo "========================================================"
 
 
-python visualize_coords.py \
-    --debug_dir /cache/wangxinxing/data/temp/renders/GSO/3D_Dollhouse_TablePurple/prompt_3/debug_coords
+# python visualize_coords.py \
+#     --debug_dir /cache/wangxinxing/data/temp/renders/GSO/3D_Dollhouse_TablePurple/prompt_3/debug_coords

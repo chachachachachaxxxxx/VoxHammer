@@ -12,9 +12,11 @@ Usage:
 
 import os
 import json
+import time
 import random
 import argparse
 import traceback
+import gc
 
 import numpy as np
 import torch
@@ -31,6 +33,39 @@ def set_seed(seed: int):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def cleanup_after_task():
+    """Best-effort cleanup between prompts to reduce long-running memory growth."""
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+
+
+def format_cuda_memory() -> str | None:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        device = torch.cuda.current_device()
+        allocated = torch.cuda.memory_allocated(device) / 1024**3
+        reserved = torch.cuda.memory_reserved(device) / 1024**3
+        peak_allocated = torch.cuda.max_memory_allocated(device) / 1024**3
+        peak_reserved = torch.cuda.max_memory_reserved(device) / 1024**3
+        return (
+            f"cuda_mem alloc={allocated:.2f}GiB reserved={reserved:.2f}GiB "
+            f"peak_alloc={peak_allocated:.2f}GiB peak_reserved={peak_reserved:.2f}GiB"
+        )
+    except Exception:
+        return None
 
 
 def setup_prompt_render_dir(shared_render_dir: str, prompt_render_dir: str):
@@ -64,7 +99,10 @@ def run_batch_edit(
 
     total = len(metadata) * 3
     done = 0
+    skipped = 0
     failed = []
+    infer_times: list[float] = []
+    batch_start = time.time()
 
     print(f"Total editing tasks: {total} ({len(metadata)} objects × 3 prompts)")
 
@@ -94,6 +132,7 @@ def run_batch_edit(
             if skip_existing and os.path.exists(output_glb):
                 print(f"[SKIP] already exists: {output_glb}")
                 done += 1
+                skipped += 1
                 continue
 
             if not os.path.exists(mask_glb):
@@ -109,6 +148,9 @@ def run_batch_edit(
             print(f"  target_prompt: {target_prompt}")
 
             try:
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+                t0 = time.time()
                 run_voxel_masking(mask_glb, prompt_render_dir)
                 set_seed(seed + hash(f"{dataset}/{object_name}/{prompt_key}") % (2**31))
                 run_3d_editing(
@@ -120,15 +162,43 @@ def run_batch_edit(
                     source_prompt=source_prompt,
                     target_prompt=target_prompt,
                 )
+                elapsed = time.time() - t0
+                infer_times.append(elapsed)
                 done += 1
-                print(f"  -> saved: {output_glb}")
+                print(f"  -> saved: {output_glb}  ({elapsed:.1f}s)")
+
+                remaining = total - done - len(failed)
+                if remaining > 0 and infer_times:
+                    avg = sum(infer_times) / len(infer_times)
+                    eta_sec = avg * remaining
+                    h, m, s = int(eta_sec // 3600), int(eta_sec % 3600 // 60), int(eta_sec % 60)
+                    wall = time.time() - batch_start
+                    wall_h, wall_m, wall_s = int(wall // 3600), int(wall % 3600 // 60), int(wall % 60)
+                    print(f"  [进度] 完成 {done}/{total} (跳过 {skipped})  "
+                          f"平均 {avg:.1f}s/个  "
+                          f"已用 {wall_h:02d}:{wall_m:02d}:{wall_s:02d}  "
+                          f"预计剩余 {h:02d}:{m:02d}:{s:02d}")
             except Exception as e:
-                print(f"[ERROR] {dataset}/{object_name}/{prompt_key}: {e}")
+                print(f"[ERROR] {dataset}/ {object_name}/ {prompt_key}: {e}")
                 traceback.print_exc()
                 failed.append(f"{dataset}/{object_name}/{prompt_key}")
+            finally:
+                mem_stats_before = format_cuda_memory()
+                cleanup_after_task()
+                if mem_stats_before:
+                    print(f"  [清理前] {mem_stats_before}")
+                    mem_stats_after = format_cuda_memory()
+                    if mem_stats_after:
+                        print(f"  [清理后] {mem_stats_after}")
 
+    total_wall = time.time() - batch_start
+    tw_h, tw_m, tw_s = int(total_wall // 3600), int(total_wall % 3600 // 60), int(total_wall % 60)
     print(f"\n{'='*60}")
-    print(f"Step 3 done. Success: {done}/{total}, Failed: {len(failed)}")
+    print(f"Step 3 done. Success: {done}/{total}, Failed: {len(failed)}, "
+          f"Total time: {tw_h:02d}:{tw_m:02d}:{tw_s:02d}")
+    if infer_times:
+        print(f"  Inference avg: {sum(infer_times)/len(infer_times):.1f}s, "
+              f"min: {min(infer_times):.1f}s, max: {max(infer_times):.1f}s")
     if failed:
         print("Failed tasks:")
         for f in failed:

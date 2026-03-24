@@ -103,6 +103,12 @@ python inference.py \
 --mask_glb assets/example/mask.glb \
 --output_dir outputs \
 --image_dir outputs/images
+
+python inference.py \
+--input_model assets/example/model.glb \
+--mask_glb assets/example/mask.glb \
+--output_dir outputs/example_image \
+--image_dir outputs/example_image/images
 ```
 
 #### Text-condition pipeline:
