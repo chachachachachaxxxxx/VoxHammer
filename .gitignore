@@ -211,3 +211,7 @@ __marimo__/
 .gradio/
 gradio_cache/
 outputs/
+
+temp/
+wandb/
+*.png
