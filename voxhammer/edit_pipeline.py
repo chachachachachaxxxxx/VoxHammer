@@ -741,7 +741,7 @@ def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, s
 # 主编辑函数 —— 论文 Figure 3 所示的完整 VoxHammer 流程
 ##############################################################################
 
-def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_prompt, target_prompt, skip_step=0, re_init=False, cfg=[5.0, 6.0, 0.0, 0.0], coord_match="elementwise"):
+def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_prompt, target_prompt, skip_step=0, re_init=False, cfg=[5.0, 6.0, 0.0, 0.0], coord_match="1d"):
     """VoxHammer 3D编辑主流程。
     
     Args:

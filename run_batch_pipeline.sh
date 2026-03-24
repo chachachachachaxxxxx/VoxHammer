@@ -16,7 +16,7 @@ set -e
 
 # ---------- defaults ----------
 GT_ROOT="/cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data"
-OUTPUT_DIR="/cache/wangxinxing/data/temp/vox_hammer_predictions_isingbug"
+OUTPUT_DIR="/cache/wangxinxing/data/temp/vox_hammer_predictions"
 RENDER_CACHE="/cache/wangxinxing/data/temp/renders"
 DATASET=""
 SEED=42
