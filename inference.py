@@ -1,7 +1,17 @@
 import os
+import random
 import argparse
 
+import numpy as np
+import torch
 from typing import Optional
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 from voxhammer.edit_pipeline import run_edit
 from voxhammer.bpy_render import render_3d_model
@@ -255,8 +265,10 @@ def main():
     parser.add_argument("--re_init", action="store_true", help="Reinitialize during editing")
     parser.add_argument("--cfg_strength", type=float, nargs=4, default=[5.0, 6.0, 0.0, 0.0], \
         help="CFG strength parameters [stage1_inv, stage1_fwd, stage2_inv, stage2_fwd]")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     
     args = parser.parse_args()
+    set_seed(args.seed)
     render_params = {"num_views": args.num_views, "resolution": args.resolution, "engine": args.render_engine}
     feature_params = {"model": args.feature_model, "batch_size": args.batch_size}
     mask_params = {"filter_method": args.filter_method, "voxel_size": args.voxel_size}
@@ -299,8 +311,10 @@ if __name__ == "__main__":
     parser.add_argument("--is_text", type=bool, default=False)
     parser.add_argument("--source_prompt", type=str, default="")
     parser.add_argument("--target_prompt", type=str, default="")
+    parser.add_argument("--seed", type=int, default=42)
     
     args = parser.parse_args()
+    set_seed(args.seed)
     if args.is_text:
         pipeline = TrellisTextTo3DPipeline.from_pretrained("microsoft/TRELLIS-text-large")
     else:
