@@ -219,7 +219,9 @@ python eval_main.py \
     --metrics psnr ssim lpips fid dino_i fvd chamfer clip_t \
     --device cuda:3 \
     --image_size 512 512 \
-    --output_dir evaluation_results
+    --output_dir evaluation_results \
+    --batch_size 128 \
+    --num_workers 16
 ```
 
 参数说明：

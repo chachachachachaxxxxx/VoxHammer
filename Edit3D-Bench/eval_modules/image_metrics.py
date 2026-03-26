@@ -5,6 +5,7 @@ Contains image quality metrics such as PSNR, SSIM, LPIPS, etc.
 
 import logging
 import os
+from pathlib import Path
 from typing import List
 
 import lpips
@@ -88,6 +89,7 @@ class ImageMetricsEvaluator:
     """Image quality evaluator"""
 
     _supported_metrics = ["psnr", "ssim", "lpips", "dino_i"]
+    _dino_model_name = "facebook/dinov2-base"
 
     def __init__(
         self,
@@ -109,16 +111,53 @@ class ImageMetricsEvaluator:
         )
 
         # Initialize DINO
-        self.dino_model = (
-            Dinov2Model.from_pretrained("facebook/dinov2-base").to(device).eval()
-        )
-        self.dino_processor = AutoImageProcessor.from_pretrained("facebook/dinov2-base")
+        self.dino_model, self.dino_processor = self._load_dino_components()
 
         # Image preprocessing
         self.to_tensor = transforms.ToTensor()
 
         # SSIM window cache
         self._ssim_window = None
+
+    def _load_dino_components(self):
+        """Load DINO components, preferring local cache if online resolution fails."""
+        local_snapshot = self._resolve_local_snapshot(self._dino_model_name)
+        try:
+            if local_snapshot is not None:
+                model = Dinov2Model.from_pretrained(
+                    local_snapshot, local_files_only=True
+                ).to(self.device).eval()
+                processor = AutoImageProcessor.from_pretrained(
+                    local_snapshot, local_files_only=True
+                )
+            else:
+                raise OSError("Local snapshot not found")
+        except OSError:
+            model = Dinov2Model.from_pretrained(self._dino_model_name).to(
+                self.device
+            ).eval()
+            processor = AutoImageProcessor.from_pretrained(self._dino_model_name)
+        return model, processor
+
+    def _resolve_local_snapshot(self, model_name: str):
+        """Return the newest local Hugging Face snapshot path when available."""
+        hf_home = os.environ.get("HF_HOME")
+        if not hf_home:
+            return None
+
+        snapshot_root = (
+            Path(hf_home)
+            / "hub"
+            / f"models--{model_name.replace('/', '--')}"
+            / "snapshots"
+        )
+        if not snapshot_root.exists():
+            return None
+
+        for snapshot in sorted(snapshot_root.iterdir(), reverse=True):
+            if snapshot.is_dir() and (snapshot / "config.json").exists():
+                return str(snapshot)
+        return None
 
     def _get_ssim_window(self, window_size: int = 11, channel: int = 3):
         """Get SSIM window with caching"""

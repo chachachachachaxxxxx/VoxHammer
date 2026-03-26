@@ -97,7 +97,7 @@ class EvaluationManager:
         elif evaluator_type == "video":
             return VideoMetricsEvaluator(
                 device=self.config.device,
-                batch_size=min(self.config.batch_size, 8),  # Avoid OOM
+                batch_size=min(self.config.batch_size, 32),  # Avoid OOM
                 num_workers=self.config.num_workers,
             )
         elif evaluator_type == "geometry":
@@ -280,9 +280,17 @@ class EvaluationManager:
 
         for metric, result in self.results.items():
             if isinstance(result, dict) and "mean" in result:
-                logger.info(
-                    f"{metric.upper()}: {result['mean']:.4f} ± {result.get('std', 0):.4f}"
-                )
+                mean = result.get("mean")
+                std = result.get("std")
+                count = result.get("count", 0)
+                if mean is None:
+                    logger.info(f"{metric.upper()}: N/A (count={count})")
+                elif std is None:
+                    logger.info(f"{metric.upper()}: {mean:.4f} (count={count})")
+                else:
+                    logger.info(
+                        f"{metric.upper()}: {mean:.4f} ± {std:.4f} (count={count})"
+                    )
             else:
                 logger.info(f"{metric.upper()}: {result}")
 

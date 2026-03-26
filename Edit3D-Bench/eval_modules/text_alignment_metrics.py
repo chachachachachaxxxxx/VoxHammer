@@ -5,6 +5,7 @@ Contains text alignment metrics such as CLIP-T
 
 import logging
 import os
+from pathlib import Path
 from typing import List
 
 import numpy as np
@@ -56,6 +57,7 @@ class TextAlignmentMetricsEvaluator:
     """Text alignment evaluator"""
 
     _supported_metrics = ["clip_t"]
+    _clip_model_name = "openai/clip-vit-base-patch32"
 
     def __init__(
         self,
@@ -70,15 +72,62 @@ class TextAlignmentMetricsEvaluator:
         self.num_workers = num_workers
 
         # Initialize CLIP model
-        self.clip_model = (
-            CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device).eval()
-        )
-        self.clip_processor = CLIPProcessor.from_pretrained(
-            "openai/clip-vit-base-patch32"
-        )
+        self.clip_model, self.clip_processor = self._load_clip_components()
 
         # Image preprocessing
         self.to_tensor = transforms.ToTensor()
+
+    def _load_clip_components(self):
+        """Load CLIP model and processor, with a local-cache fallback."""
+        local_snapshot = self._resolve_local_snapshot(self._clip_model_name)
+        try:
+            if local_snapshot is not None:
+                model = CLIPModel.from_pretrained(
+                    local_snapshot, local_files_only=True, use_safetensors=False
+                ).to(self.device).eval()
+                processor = CLIPProcessor.from_pretrained(
+                    local_snapshot, local_files_only=True
+                )
+            else:
+                raise OSError("Local snapshot not found")
+        except OSError:
+            model = CLIPModel.from_pretrained(
+                self._clip_model_name, use_safetensors=False
+            ).to(
+                self.device
+            ).eval()
+            processor = CLIPProcessor.from_pretrained(self._clip_model_name)
+        return model, processor
+
+    def _resolve_local_snapshot(self, model_name: str):
+        """Return the newest local Hugging Face snapshot path when available."""
+        hf_home = os.environ.get("HF_HOME")
+        if not hf_home:
+            return None
+
+        snapshot_root = (
+            Path(hf_home)
+            / "hub"
+            / f"models--{model_name.replace('/', '--')}"
+            / "snapshots"
+        )
+        if not snapshot_root.exists():
+            return None
+
+        for snapshot in sorted(snapshot_root.iterdir(), reverse=True):
+            if snapshot.is_dir() and (snapshot / "config.json").exists():
+                return str(snapshot)
+        return None
+
+    def _unwrap_clip_embedding(self, features: torch.Tensor) -> torch.Tensor:
+        """Extract the projected embedding across different transformers versions."""
+        if hasattr(features, "pooler_output"):
+            return features.pooler_output
+        if isinstance(features, tuple):
+            if len(features) == 0:
+                raise ValueError("Empty CLIP feature tuple received")
+            return features[-1]
+        return features
 
     def _collate_fn(self, batch):
         """Custom collate function to handle None values"""
@@ -106,15 +155,17 @@ class TextAlignmentMetricsEvaluator:
             with torch.no_grad():
                 # Process image and text
                 image_inputs = self.clip_processor(
-                    images=image, return_tensors="pt"
+                    images=[image], return_tensors="pt"
                 ).to(self.device)
                 text_inputs = self.clip_processor(
-                    text=text, return_tensors="pt", padding=True, truncation=True
+                    text=[text], return_tensors="pt", padding=True, truncation=True
                 ).to(self.device)
 
                 # Get image and text features
                 image_features = self.clip_model.get_image_features(**image_inputs)
                 text_features = self.clip_model.get_text_features(**text_inputs)
+                image_features = self._unwrap_clip_embedding(image_features)
+                text_features = self._unwrap_clip_embedding(text_features)
 
                 # Normalize features
                 image_features = image_features / image_features.norm(

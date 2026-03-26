@@ -373,29 +373,30 @@ def slat_attn_forward(self, x, context=None, slat_kv=None, kv_mask=None, t_laten
             slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_k"] = k.cpu()
             slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_v"] = v.cpu()
         else:
-            # 编辑阶段: 通过坐标匹配替换保留区域的K特征
-            # kv_mask 是保留区域的坐标集合 (非二值掩码)
-            # match_1: 当前K的坐标与保留区域坐标的匹配矩阵
-            # match_2: 缓存K的坐标与保留区域坐标的匹配矩阵
-            match_1_k = (k.coords.unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
-            match_2_k = (slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_k"].coords.cuda().unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
-            idx_1_k = match_1_k.float().argmax(0)
-            idx_2_k = match_2_k.float().argmax(0)
-            feats_k = k.feats.clone()
-            # 保留区域的K特征用缓存值覆盖
-            feats_k[idx_1_k] = slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_k"].feats.cuda()[idx_2_k]
-            k = k.replace(feats_k)
-            k = k.type(q.dtype)
+            if kv_mask.shape[0] != 0 and slat_kv:
+                # 编辑阶段: 通过坐标匹配替换保留区域的K特征
+                # kv_mask 是保留区域的坐标集合 (非二值掩码)
+                # match_1: 当前K的坐标与保留区域坐标的匹配矩阵
+                # match_2: 缓存K的坐标与保留区域坐标的匹配矩阵
+                match_1_k = (k.coords.unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
+                match_2_k = (slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_k"].coords.cuda().unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
+                idx_1_k = match_1_k.float().argmax(0)
+                idx_2_k = match_2_k.float().argmax(0)
+                feats_k = k.feats.clone()
+                # 保留区域的K特征用缓存值覆盖
+                feats_k[idx_1_k] = slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_k"].feats.cuda()[idx_2_k]
+                k = k.replace(feats_k)
+                k = k.type(q.dtype)
 
-            # 同样替换保留区域的V特征
-            match_1_v = (v.coords.unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
-            match_2_v = (slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_v"].coords.cuda().unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
-            idx_1_v = match_1_v.float().argmax(0)
-            idx_2_v = match_2_v.float().argmax(0)
-            feats_v = v.feats.clone()
-            feats_v[idx_1_v] = slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_v"].feats.cuda()[idx_2_v]
-            v = v.replace(feats_v)
-            v = v.type(q.dtype)
+                # 同样替换保留区域的V特征
+                match_1_v = (v.coords.unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
+                match_2_v = (slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_v"].coords.cuda().unsqueeze(1) == kv_mask.unsqueeze(0)).all(dim=-1)
+                idx_1_v = match_1_v.float().argmax(0)
+                idx_2_v = match_2_v.float().argmax(0)
+                feats_v = v.feats.clone()
+                feats_v[idx_1_v] = slat_kv[f"{t_latent}_{order}_{pos}_{layer}_{self._type}_v"].feats.cuda()[idx_2_v]
+                v = v.replace(feats_v)
+                v = v.type(q.dtype)
         # 从 SparseTensor 提取特征张量，转换为标准注意力输入格式
         h = q
         q = q.feats
@@ -614,13 +615,14 @@ class InversionFlowEulerGuidanceIntervalSampler(FlowEulerGuidanceIntervalSampler
                 elif stage == 2:
                     # SLAT阶段 —— 论文公式(5): ∀u∈Ωkeep: z_t[u] ← ẑ_t[u]
                     # 通过坐标匹配找到保留区域对应位置，逐点替换特征
-                    match_1 = (sample.coords.unsqueeze(1) == latent_mask.unsqueeze(0)).all(dim=-1)
-                    match_2 = (latent[f"{t_latent}"].coords.cuda().unsqueeze(1) == latent_mask.unsqueeze(0)).all(dim=-1)
-                    idx_1 = match_1.float().argmax(0)
-                    idx_2 = match_2.float().argmax(0)
-                    feats = sample.feats.clone()
-                    feats[idx_1] = latent[f"{t_latent}"].feats.cuda()[idx_2]
-                    sample = sample.replace(feats)
+                    if latent_mask.shape[0] != 0 and latent:
+                        match_1 = (sample.coords.unsqueeze(1) == latent_mask.unsqueeze(0)).all(dim=-1)
+                        match_2 = (latent[f"{t_latent}"].coords.cuda().unsqueeze(1) == latent_mask.unsqueeze(0)).all(dim=-1)
+                        idx_1 = match_1.float().argmax(0)
+                        idx_2 = match_2.float().argmax(0)
+                        feats = sample.feats.clone()
+                        feats[idx_1] = latent[f"{t_latent}"].feats.cuda()[idx_2]
+                        sample = sample.replace(feats)
             # 执行一步采样（Taylor改进的Euler更新）
             sample = self.sample_once(model, sample, t_curr, t_prev, cond, cfg_strength, kv, self_kv_mask, cross_kv_mask, t_latent, is_text)
             if inverse_bool:
@@ -690,6 +692,10 @@ def sample_slat_inverse(pipeline, cond_src, slat_src, coords_mask, cfg_strength_
     of the ST stage by removing the edit voxels, normalize the features,
     and run the same Taylor-improved inversion scheme"
     """
+    if coords_mask.shape[0] == 0:
+        print("[WARN] coords_preserve is empty; skipping SLAT inverse preservation and continuing with full-region editing.")
+        return {}, {}
+
     stage = 2
     coords_mask = torch.cat([torch.zeros(coords_mask.shape[0], 1).int().cuda(), coords_mask], dim=1)
     # 提取保留区域 Ωkeep: 找到 slat_src 中属于保留区域的体素
@@ -729,6 +735,12 @@ def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, s
         cfg_strength = pipeline.sparse_structure_sampler_params["cfg_strength"]
     else:
         cfg_strength = cfg_strength_stage_2_forward
+    # 当保留区域为空、SLAT 反转被跳过时，不存在可用于替换的缓存。
+    # 此时应退化为全区域编辑，禁用 self/cross KV replacement，
+    # 否则 cross-attention 会在空字典上查找缓存 key 并触发 KeyError。
+    if not slat_kv:
+        slat_self_kv_mask = None
+        slat_cross_kv_mask = None
     slat, slat_latent, slat_kv = slat_sampler.sample(flow_model, stage, noise, cond_tgt, cfg_strength, slat_latent, coords_mask, slat_kv, slat_self_kv_mask, slat_cross_kv_mask, is_text=is_text)
     # 反归一化
     std = torch.tensor(pipeline.slat_normalization["std"], device=pipeline.device)[None]
@@ -737,6 +749,9 @@ def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, s
 
     # 最终特征覆盖: 保留区域用原始SLAT特征替换去噪结果
     # 确保未编辑区域的几何和纹理完全保真
+    if coords_mask.shape[0] == 0:
+        return slat
+
     match_1 = (coords_tgt.unsqueeze(1) == coords_mask.unsqueeze(0)).all(dim=-1)
     match_2 = (slat_src.coords.unsqueeze(1) == coords_mask.unsqueeze(0)).all(dim=-1)
     idx_1 = match_1.float().argmax(0)
