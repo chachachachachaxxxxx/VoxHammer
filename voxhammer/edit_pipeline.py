@@ -16,7 +16,9 @@ import os
 os.environ["ATTN_BACKEND"] = "sdpa"
 os.environ["SPCONV_ALGO"] = "native"
 
+import gc
 import rembg
+import psutil
 import torch
 import utils3d
 import numpy as np
@@ -76,7 +78,12 @@ def image_rgb(img_path):
         image_rgb = background
     return image_rgb
 
-def preprocess_image(img_src_path, img_tgt_path, img_mask_path):
+def get_process_rss_gib():
+    """返回当前进程的 RSS（GiB），用于观察系统内存占用。"""
+    process = psutil.Process(os.getpid())
+    return process.memory_info().rss / 1024**3
+
+def preprocess_image(pipeline, img_src_path, img_tgt_path, img_mask_path):
     """预处理源图像、目标编辑图像和2D掩码。
     
     对源图和目标图进行背景去除(rembg)，基于二者的联合边界框进行
@@ -93,8 +100,10 @@ def preprocess_image(img_src_path, img_tgt_path, img_mask_path):
         img_src = img_src.resize(resize_size, Image.Resampling.LANCZOS)
         img_tgt = img_tgt.resize(resize_size, Image.Resampling.LANCZOS)
         img_mask = img_mask.resize(resize_size, Image.Resampling.LANCZOS)
-    pre_img_src = rembg.remove(img_src, session=rembg.new_session("u2net"))
-    pre_img_tgt = rembg.remove(img_tgt, session=rembg.new_session("u2net"))
+    if getattr(pipeline, "rembg_session", None) is None:
+        pipeline.rembg_session = rembg.new_session("u2net")
+    pre_img_src = rembg.remove(img_src, session=pipeline.rembg_session)
+    pre_img_tgt = rembg.remove(img_tgt, session=pipeline.rembg_session)
     pre_img_src_np = np.array(pre_img_src)
     pre_img_tgt_np = np.array(pre_img_tgt)
     alpha_src = pre_img_src_np[:, :, 3]
@@ -795,7 +804,7 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
         img_src_path = os.path.join(image_dir, "2d_render.png")
         img_tgt_path = os.path.join(image_dir, "2d_edit.png")
         img_mask_path = os.path.join(image_dir, "2d_mask.png")
-        pre_src, pre_tgt, pre_mask = preprocess_image(img_src_path, img_tgt_path, img_mask_path)
+        pre_src, pre_tgt, pre_mask = preprocess_image(pipeline, img_src_path, img_tgt_path, img_mask_path)
         cond_src = pipeline.get_cond([pre_src])
         cond_tgt = pipeline.get_cond([pre_tgt])
     else:
@@ -844,6 +853,17 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
     voxel_tgt = sample_sparse_structure_denoise(pipeline, cond_tgt, noise, voxel_src, voxel_mask, ss_latent, ss_latent_mask, ss_kv, ss_self_kv_mask, cross_kv_mask, cfg_strength_stage_1_forward, skip_step, re_init, is_text)
     # 从编辑后的体素中提取新的稀疏结构坐标
     coords_tgt = torch.argwhere(voxel_tgt > 0)[:, [0, 2, 3, 4]].int()
+    print(f"[RSS] ST阶段清理前: {get_process_rss_gib():.2f} GiB")
+    del noise
+    del ss_latent
+    del ss_kv
+    del ss_latent_mask
+    del ss_self_kv_mask
+    del voxel_mask
+    del voxel_src
+    del voxel_tgt
+    gc.collect()
+    print(f"[RSS] ST阶段清理后: {get_process_rss_gib():.2f} GiB")
 
     # ===== Step 3: SLAT阶段 —— 反转 + 编辑 =====
     slat_self_kv_mask = ply_to_slat_mask(coords_tgt, coords_preserve)
@@ -851,6 +871,18 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
     slat_latent, slat_kv = sample_slat_inverse(pipeline, cond_src, slat_src, coords_preserve, cfg_strength_stage_2_inverse, is_text)
     # SLAT去噪: 在新结构上去噪精细几何和纹理
     slat_tgt = sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_preserve, slat_latent, slat_kv, slat_self_kv_mask, cross_kv_mask, cfg_strength_stage_2_forward, is_text)
+    print(f"[RSS] SLAT阶段清理前: {get_process_rss_gib():.2f} GiB")
+    del slat_latent
+    del slat_kv
+    del slat_self_kv_mask
+    del cross_kv_mask
+    del coords_tgt
+    del coords_preserve
+    del slat_src
+    del cond_src
+    del cond_tgt
+    gc.collect()
+    print(f"[RSS] SLAT阶段清理后: {get_process_rss_gib():.2f} GiB")
 
     # ===== Step 4: 解码并导出 =====
     assets_tgt = pipeline.decode_slat(slat_tgt, ["gaussian", "mesh"])
