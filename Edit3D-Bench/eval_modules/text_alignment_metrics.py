@@ -73,6 +73,7 @@ class TextAlignmentMetricsEvaluator:
 
         # Initialize CLIP model
         self.clip_model, self.clip_processor = self._load_clip_components()
+        self._text_feature_cache = {}
 
         # Image preprocessing
         self.to_tensor = transforms.ToTensor()
@@ -149,40 +150,55 @@ class TextAlignmentMetricsEvaluator:
 
         return collated
 
-    def _compute_clip_similarity(self, image: Image.Image, text: str) -> float:
-        """Calculate CLIP image-text similarity"""
-        try:
-            with torch.no_grad():
-                # Process image and text
-                image_inputs = self.clip_processor(
-                    images=[image], return_tensors="pt"
-                ).to(self.device)
-                text_inputs = self.clip_processor(
-                    text=[text], return_tensors="pt", padding=True, truncation=True
-                ).to(self.device)
+    @torch.no_grad()
+    def _get_text_features(self, texts: List[str]) -> torch.Tensor:
+        """Encode texts once and reuse cached CLIP text features."""
+        missing_texts = []
+        for text in texts:
+            if text not in self._text_feature_cache:
+                missing_texts.append(text)
 
-                # Get image and text features
-                image_features = self.clip_model.get_image_features(**image_inputs)
-                text_features = self.clip_model.get_text_features(**text_inputs)
-                image_features = self._unwrap_clip_embedding(image_features)
-                text_features = self._unwrap_clip_embedding(text_features)
+        if missing_texts:
+            unique_missing_texts = list(dict.fromkeys(missing_texts))
+            text_inputs = self.clip_processor(
+                text=unique_missing_texts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+            )
+            text_inputs = {
+                key: value.to(self.device, non_blocking=True)
+                for key, value in text_inputs.items()
+            }
+            text_features = self.clip_model.get_text_features(**text_inputs)
+            text_features = self._unwrap_clip_embedding(text_features)
+            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
 
-                # Normalize features
-                image_features = image_features / image_features.norm(
-                    dim=-1, keepdim=True
-                )
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+            for text, feature in zip(unique_missing_texts, text_features):
+                self._text_feature_cache[text] = feature.detach().cpu()
 
-                # Calculate cosine similarity
-                similarity = torch.cosine_similarity(
-                    image_features, text_features, dim=-1
-                )
+        return torch.stack([self._text_feature_cache[text] for text in texts], dim=0).to(
+            self.device, non_blocking=True
+        )
 
-                return similarity.item()
+    @torch.no_grad()
+    def _compute_clip_similarity_batch(
+        self, images: List[Image.Image], texts: List[str]
+    ) -> List[float]:
+        """Calculate CLIP image-text similarity for a whole batch."""
+        image_inputs = self.clip_processor(images=images, return_tensors="pt")
+        image_inputs = {
+            key: value.to(self.device, non_blocking=True)
+            for key, value in image_inputs.items()
+        }
 
-        except Exception as e:
-            logger.warning(f"CLIP similarity calculation failed: {e}")
-            return None
+        image_features = self.clip_model.get_image_features(**image_inputs)
+        image_features = self._unwrap_clip_embedding(image_features)
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+
+        text_features = self._get_text_features(texts)
+        similarity = torch.sum(image_features * text_features, dim=-1)
+        return similarity.detach().cpu().tolist()
 
     def _compute_clip_t_with_dataloader(self, image_text_pairs) -> dict:
         """Calculate CLIP-T using DataLoader"""
@@ -212,27 +228,20 @@ class TextAlignmentMetricsEvaluator:
                 skipped += self.batch_size
                 continue
 
-            batch_size = len(batch["id"])
-
-            for i in range(batch_size):
-                try:
-                    # Calculate CLIP similarity
-                    similarity = self._compute_clip_similarity(
-                        batch["image"][i], batch["text"][i]
-                    )
-
-                    if similarity is not None:
-                        scores.append(similarity)
-                        processed += 1
-                    else:
-                        skipped += 1
-
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to process image-text pair {batch['id'][i]}: {e}"
-                    )
-                    skipped += 1
-                    continue
+            try:
+                similarities = self._compute_clip_similarity_batch(
+                    batch["image"], batch["text"]
+                )
+                scores.extend(similarities)
+                processed += len(similarities)
+            except Exception as e:
+                logger.warning(
+                    "Failed to process CLIP-T batch starting at %s: %s",
+                    batch["id"][0],
+                    e,
+                )
+                skipped += len(batch["id"])
+                continue
 
         return scores, processed, skipped
 

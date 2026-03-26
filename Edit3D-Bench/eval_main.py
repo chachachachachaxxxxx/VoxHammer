@@ -30,6 +30,15 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+EVALUATOR_CLASS_MAP = {
+    "image": ImageMetricsEvaluator,
+    "distribution": DistributionMetricsEvaluator,
+    "video": VideoMetricsEvaluator,
+    "geometry": GeometryMetricsEvaluator,
+    "text_alignment": TextAlignmentMetricsEvaluator,
+}
+
+
 @dataclass
 class EvaluationConfig:
     """Evaluation configuration"""
@@ -77,6 +86,53 @@ class EvaluationManager:
         # Results storage
         self.results = {}
 
+    def _get_requested_evaluator_types(self) -> List[str]:
+        """Return evaluator types required by the requested metrics."""
+        requested_metrics = set(self.config.metrics)
+        requested_evaluators = []
+
+        for evaluator_type, evaluator_class in EVALUATOR_CLASS_MAP.items():
+            supported_metrics = getattr(evaluator_class, "_supported_metrics", [])
+            if requested_metrics & set(supported_metrics):
+                requested_evaluators.append(evaluator_type)
+
+        return requested_evaluators
+
+    def _build_evaluation_tasks(
+        self, data_pairs: Dict[str, Any], requested_evaluators: List[str]
+    ) -> List[Tuple[str, Any, Any]]:
+        """Build evaluation tasks from the loaded data."""
+        evaluation_tasks = []
+
+        if "image" in requested_evaluators:
+            evaluation_tasks.append(
+                (
+                    "image",
+                    data_pairs["image_pairs"],
+                    data_pairs.get("edit_instruction_samples", []),
+                )
+            )
+        if "distribution" in requested_evaluators:
+            evaluation_tasks.append(
+                ("distribution", data_pairs["gt_images"], data_pairs["pred_images"])
+            )
+        if "video" in requested_evaluators:
+            evaluation_tasks.append(
+                ("video", data_pairs["gt_videos"], data_pairs["pred_videos"])
+            )
+        if "geometry" in requested_evaluators:
+            evaluation_tasks.append(
+                (
+                    "geometry",
+                    data_pairs["gt_models"],
+                    (data_pairs["pred_models"], data_pairs["masks"]),
+                )
+            )
+        if "text_alignment" in requested_evaluators:
+            evaluation_tasks.append(("text_alignment", data_pairs["image_text_pairs"], None))
+
+        return evaluation_tasks
+
     def _create_evaluator(self, evaluator_type: str):
         """Create evaluator of specified type"""
         if evaluator_type == "image":
@@ -120,7 +176,7 @@ class EvaluationManager:
     def _cleanup_evaluator(self, evaluator):
         """Clean up evaluator and release GPU memory"""
         # Clean up various models
-        model_attrs = ["model", "dino_model", "clip_model", "i3d_model"]
+        model_attrs = ["model", "dino_model", "clip_model", "i3d_model", "lpips_fn", "fid"]
         for attr in model_attrs:
             if hasattr(evaluator, attr):
                 delattr(evaluator, attr)
@@ -139,49 +195,29 @@ class EvaluationManager:
     def run_evaluation(self) -> Dict[str, Any]:
         """Run complete evaluation"""
         logger.info("Starting evaluation...")
+        requested_evaluators = self._get_requested_evaluator_types()
+
+        if not requested_evaluators:
+            logger.warning("No evaluator matches the requested metrics: %s", self.config.metrics)
+            return self.results
+
+        logger.info("Requested evaluators: %s", ", ".join(requested_evaluators))
 
         # 1. Load data
         logger.info("Loading data...")
-        data_pairs = self.data_loader.load_all_data()
+        data_pairs = self.data_loader.load_all_data(
+            required_evaluators=set(requested_evaluators)
+        )
 
         # 2. Define evaluation tasks and corresponding data
-        evaluation_tasks = [
-            ("image", data_pairs["image_pairs"], None),
-            ("distribution", data_pairs["gt_images"], data_pairs["pred_images"]),
-            ("video", data_pairs["gt_videos"], data_pairs["pred_videos"]),
-            (
-                "geometry",
-                data_pairs["gt_models"],
-                (data_pairs["pred_models"], data_pairs["masks"]),
-            ),
-            ("text_alignment", data_pairs["image_text_pairs"], None),
-        ]
+        evaluation_tasks = self._build_evaluation_tasks(
+            data_pairs, requested_evaluators
+        )
 
         # 3. Run evaluators one by one
         for evaluator_type, data1, data2 in evaluation_tasks:
-            # Check if this type of evaluation is needed
-            evaluator_class_map = {
-                "image": ImageMetricsEvaluator,
-                "distribution": DistributionMetricsEvaluator,
-                "video": VideoMetricsEvaluator,
-                "geometry": GeometryMetricsEvaluator,
-                "text_alignment": TextAlignmentMetricsEvaluator,
-            }
-
-            evaluator_class = evaluator_class_map.get(evaluator_type)
-            if not evaluator_class:
-                logger.warning(f"Unknown evaluator type: {evaluator_type}")
-                continue
-
-            supported_metrics = getattr(evaluator_class, "_supported_metrics", [])
-
-            if not set(self.config.metrics) & set(supported_metrics):
-                logger.info(
-                    f"Skipping {evaluator_type} evaluator (no relevant metrics)"
-                )
-                continue
-
             logger.info(f"Initializing and computing {evaluator_type} metrics...")
+            evaluator = None
 
             try:
                 # Create evaluator
@@ -189,7 +225,13 @@ class EvaluationManager:
 
                 # Run evaluation
                 if evaluator_type == "image":
-                    self.results.update(evaluator.compute(data1, self.config.metrics))
+                    self.results.update(
+                        evaluator.compute(
+                            data1,
+                            self.config.metrics,
+                            edit_instruction_samples=data2,
+                        )
+                    )
                 elif evaluator_type == "distribution":
                     self.results.update(
                         evaluator.compute(data1, data2, self.config.metrics)
@@ -214,10 +256,11 @@ class EvaluationManager:
                 continue
             finally:
                 # Clean up evaluator and release GPU memory
-                self._cleanup_evaluator(evaluator)
-                logger.info(
-                    f"{evaluator_type} evaluator cleaned up, GPU memory released"
-                )
+                if evaluator is not None:
+                    self._cleanup_evaluator(evaluator)
+                    logger.info(
+                        f"{evaluator_type} evaluator cleaned up, GPU memory released"
+                    )
 
         # 4. Save results
         self._save_results()
@@ -313,7 +356,17 @@ def main():
     parser.add_argument(
         "--metrics",
         nargs="+",
-        choices=["psnr", "ssim", "lpips", "fid", "dino_i", "fvd", "chamfer", "clip_t"],
+        choices=[
+            "psnr",
+            "ssim",
+            "lpips",
+            "fid",
+            "dino_i",
+            "dino_if",
+            "fvd",
+            "chamfer",
+            "clip_t",
+        ],
         default=["psnr", "ssim", "lpips", "fid"],
         help="Evaluation metrics to compute",
     )

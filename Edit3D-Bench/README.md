@@ -5,7 +5,7 @@ An integrated evaluation system for computing multiple evaluation metrics on the
 ## Features
 
 Supported Evaluation Metrics:
-1. **Image Metrics**: PSNR, SSIM, LPIPS, DINO-I
+1. **Image Metrics**: PSNR, SSIM, LPIPS, DINO-IF
 2. **Distribution Metrics**: FID
 3. **Video Metrics**: FVD
 4. **3D Geometry Metrics**: Chamfer Distance
@@ -58,6 +58,7 @@ data/
 │           │   ├── visual_*.png
 │           │   ├── mask_*.png
 │           │   └── visual3d.mp4
+│           ├── 2d_edit.png
 │           ├── 3d_edit_region.glb
 │           └── prompt.txt (optional)
 └── PartObjaverse-Tiny/
@@ -125,7 +126,7 @@ The rendering may take some time.
 python eval_main.py \
     --gt_root /path/to/Edit3D-Bench/data \
     --pred_root /path/to/exp_comparison/your_method_name \
-    --metrics psnr ssim lpips fid dino_i fvd chamfer clip_t \
+    --metrics psnr ssim lpips fid dino_if fvd chamfer clip_t \
     --device cuda:0 \
     --image_size 512 512 \
     --output_dir evaluation_results

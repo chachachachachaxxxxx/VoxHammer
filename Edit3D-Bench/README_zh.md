@@ -17,7 +17,7 @@
 * **PSNR**
 * **SSIM**
 * **LPIPS**
-* **DINO-I**
+* **DINO-IF**
 
 ### 2. 分布指标（Distribution Metrics）
 
@@ -91,6 +91,7 @@ data/
 │           │   ├── visual_*.png
 │           │   ├── mask_*.png
 │           │   └── visual3d.mp4
+│           ├── 2d_edit.png
 │           ├── 3d_edit_region.glb
 │           └── prompt.txt (可选)
 └── PartObjaverse-Tiny/
@@ -189,6 +190,13 @@ python render.py \
   --shard_id 0 \
   --skip_existing \
   --quiet_blender
+
+python render.py \
+  --base_dir /cache/wangxinxing/data/temp/gt_copy \
+  --num_shards 4 \
+  --shard_id 0 \
+  --skip_existing \
+  --quiet_blender
 ```
 
 该步骤会生成：
@@ -208,7 +216,7 @@ python render.py \
 python eval_main.py \
     --gt_root /path/to/Edit3D-Bench/data \
     --pred_root /path/to/exp_comparison/your_method_name \
-    --metrics psnr ssim lpips fid dino_i fvd chamfer clip_t \
+    --metrics psnr ssim lpips fid dino_if fvd chamfer clip_t \
     --device cuda:0 \
     --image_size 512 512 \
     --output_dir evaluation_results
@@ -216,12 +224,19 @@ python eval_main.py \
 python eval_main.py \
     --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
     --pred_root /cache/wangxinxing/data/temp/vox_hammer_predictions \
-    --metrics psnr ssim lpips fid dino_i fvd chamfer clip_t \
+    --metrics psnr ssim lpips dino_if fid fvd chamfer clip_t \
     --device cuda:3 \
     --image_size 512 512 \
-    --output_dir evaluation_results \
-    --batch_size 128 \
-    --num_workers 16
+    --output_dir evaluation_results 
+
+python eval_main.py \
+    --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
+    --pred_root /cache/wangxinxing/data/temp/gt_copy \
+    --metrics psnr ssim lpips dino_if fid fvd chamfer clip_t \
+    --device cuda:3 \
+    --image_size 512 512 \
+    --output_dir evaluation_results 
+
 ```
 
 参数说明：
