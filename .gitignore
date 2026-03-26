@@ -215,3 +215,5 @@ outputs/
 temp/
 wandb/
 *.png
+*.pth
+Edit3D-Bench/evaluation_results

@@ -183,6 +183,12 @@ exp_comparison/
 
 ```bash
 python render.py --base_dir /path/to/exp_comparison/your_method_name
+python render.py \
+  --base_dir /cache/wangxinxing/data/temp/vox_hammer_predictions \
+  --num_shards 4 \
+  --shard_id 0 \
+  --skip_existing \
+  --quiet_blender
 ```
 
 该步骤会生成：
@@ -204,6 +210,14 @@ python eval_main.py \
     --pred_root /path/to/exp_comparison/your_method_name \
     --metrics psnr ssim lpips fid dino_i fvd chamfer clip_t \
     --device cuda:0 \
+    --image_size 512 512 \
+    --output_dir evaluation_results
+
+python eval_main.py \
+    --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
+    --pred_root /cache/wangxinxing/data/temp/vox_hammer_predictions \
+    --metrics psnr ssim lpips fid dino_i fvd chamfer clip_t \
+    --device cuda:3 \
     --image_size 512 512 \
     --output_dir evaluation_results
 ```
