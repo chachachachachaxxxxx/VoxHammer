@@ -1,4 +1,4 @@
-BASE=/cache/wangxinxing/data/temp/vox_hammer_predictions
+BASE=/cache/wangxinxing/data/temp/gt_copy
 
 for i in 0 1 2 3; do
   CUDA_VISIBLE_DEVICES=$i python render.py \
