@@ -16,7 +16,7 @@ set -e
 
 # ---------- defaults ----------
 GT_ROOT="/cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data"
-OUTPUT_DIR="/cache/wangxinxing/data/temp/vox_hammer_predictions"
+OUTPUT_DIR="/cache/wangxinxing/data/temp/vox_hammer_predictions_soft"
 RENDER_CACHE="/cache/wangxinxing/data/temp/renders"
 DATASET=""
 SEED=42
@@ -83,17 +83,19 @@ echo ""
 echo "[Pipeline] STEP 3/3 - Batch 3D Editing"
 echo "--------------------------------------------------------"
 # VOXHAMMER_DEBUG_COORDS=1 
-# python batch_step3_edit.py \
-#     --gt_root "$GT_ROOT" \
-#     --output_dir "$OUTPUT_DIR" \
-#     --render_cache "$RENDER_CACHE" \
-#     --seed "$SEED" \
-#     $DATASET_ARG \
-#     $SKIP_FLAG 
+python batch_step3_edit.py \
+    --gt_root "$GT_ROOT" \
+    --output_dir "$OUTPUT_DIR" \
+    --render_cache "$RENDER_CACHE" \
+    --seed "$SEED" \
+    $DATASET_ARG \
+    $SKIP_FLAG \
+    --soft_mask \
+    --slat_soft_mask
 
-python batch_step3_copy_source.py \
-  --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
-  --output_dir /cache/wangxinxing/data/temp/gt_copy 
+# python batch_step3_copy_source.py \
+#   --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
+#   --output_dir /cache/wangxinxing/data/temp/gt_copy 
 
 echo ""
 echo "[Pipeline] STEP 3/3 - Editing complete."

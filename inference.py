@@ -140,7 +140,17 @@ def run_3d_editing(pipeline, render_dir: str, output_path: str, image_dir: str, 
     print("=" * 50)
     print("STEP 4: 3D Editing")
     print("=" * 50)
-    default_params = {"skip_step": 0, "re_init": False, "cfg": [5.0, 6.0, 0.0, 0.0]}
+    default_params = {
+        "skip_step": 0,
+        "re_init": False,
+        "cfg": [5.0, 6.0, 0.0, 0.0],
+        "soft_mask": False,
+        "soft_mask_dilation": 2,
+        "soft_mask_sigma": 1.0,
+        "slat_soft_mask": False,
+        "slat_soft_mask_dilation": 2,
+        "slat_soft_mask_sigma": 1.0,
+    }
     default_params.update(edit_kwargs)
     print(f"Render directory: {render_dir}")
     print(f"Image directory: {image_dir}")
@@ -263,6 +273,12 @@ def main():
 
     parser.add_argument("--skip_step", type=int, default=0, help="Skip steps in editing")
     parser.add_argument("--re_init", action="store_true", help="Reinitialize during editing")
+    parser.add_argument("--soft_mask", action="store_true", help="Use dilation + Gaussian falloff soft mask for ST latent replacement")
+    parser.add_argument("--soft_mask_dilation", type=int, default=2, help="3D dilation radius (in voxels) for soft mask")
+    parser.add_argument("--soft_mask_sigma", type=float, default=1.0, help="3D Gaussian sigma (in voxels) for soft mask")
+    parser.add_argument("--slat_soft_mask", action="store_true", help="Use dilation + Gaussian falloff soft mask for SLAT latent/source feature blending")
+    parser.add_argument("--slat_soft_mask_dilation", type=int, default=2, help="3D dilation radius (in voxels) for SLAT soft mask")
+    parser.add_argument("--slat_soft_mask_sigma", type=float, default=1.0, help="3D Gaussian sigma (in voxels) for SLAT soft mask")
     parser.add_argument("--cfg_strength", type=float, nargs=4, default=[5.0, 6.0, 0.0, 0.0], \
         help="CFG strength parameters [stage1_inv, stage1_fwd, stage2_inv, stage2_fwd]")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
@@ -272,7 +288,17 @@ def main():
     render_params = {"num_views": args.num_views, "resolution": args.resolution, "engine": args.render_engine}
     feature_params = {"model": args.feature_model, "batch_size": args.batch_size}
     mask_params = {"filter_method": args.filter_method, "voxel_size": args.voxel_size}
-    edit_params = {"skip_step": args.skip_step, "re_init": args.re_init, "cfg": args.cfg_strength}
+    edit_params = {
+        "skip_step": args.skip_step,
+        "re_init": args.re_init,
+        "cfg": args.cfg_strength,
+        "soft_mask": args.soft_mask,
+        "soft_mask_dilation": args.soft_mask_dilation,
+        "soft_mask_sigma": args.soft_mask_sigma,
+        "slat_soft_mask": args.slat_soft_mask,
+        "slat_soft_mask_dilation": args.slat_soft_mask_dilation,
+        "slat_soft_mask_sigma": args.slat_soft_mask_sigma,
+    }
     try:
         if args.is_text:
             pipeline = TrellisTextTo3DPipeline.from_pretrained("microsoft/TRELLIS-text-large")
@@ -301,6 +327,13 @@ def main():
         raise
 
 if __name__ == "__main__":
+    '''
+    python inference.py \
+--input_model assets/example/model.glb \
+--mask_glb assets/example/mask.glb \
+--output_dir outputs/example_image_soft \
+--image_dir outputs/example_image/images 
+'''
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--input_model", type=str, default="assets/example/model.glb")
@@ -311,6 +344,12 @@ if __name__ == "__main__":
     parser.add_argument("--is_text", type=bool, default=False)
     parser.add_argument("--source_prompt", type=str, default="")
     parser.add_argument("--target_prompt", type=str, default="")
+    parser.add_argument("--soft_mask", action="store_true")
+    parser.add_argument("--soft_mask_dilation", type=int, default=2)
+    parser.add_argument("--soft_mask_sigma", type=float, default=1.0)
+    parser.add_argument("--slat_soft_mask", action="store_true")
+    parser.add_argument("--slat_soft_mask_dilation", type=int, default=2)
+    parser.add_argument("--slat_soft_mask_sigma", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     
     args = parser.parse_args()
@@ -330,5 +369,13 @@ if __name__ == "__main__":
         is_text=args.is_text,
         source_prompt=args.source_prompt,
         target_prompt=args.target_prompt,
+        edit_params={
+            "soft_mask": args.soft_mask,
+            "soft_mask_dilation": args.soft_mask_dilation,
+            "soft_mask_sigma": args.soft_mask_sigma,
+            "slat_soft_mask": args.slat_soft_mask,
+            "slat_soft_mask_dilation": args.slat_soft_mask_dilation,
+            "slat_soft_mask_sigma": args.slat_soft_mask_sigma,
+        },
     )
     print(f"Pipeline completed successfully! Result saved to `output.glb` in `{args.output_dir}`")

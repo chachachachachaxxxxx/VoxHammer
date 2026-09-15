@@ -60,6 +60,12 @@ def run_batch(
     skip_existing: bool,
     pipeline,
     seed: int = 42,
+    soft_mask: bool = False,
+    soft_mask_dilation: int = 2,
+    soft_mask_sigma: float = 1.0,
+    slat_soft_mask: bool = False,
+    slat_soft_mask_dilation: int = 2,
+    slat_soft_mask_sigma: float = 1.0,
 ):
     metadata_path = os.path.join(gt_root, "metadata.json")
     with open(metadata_path) as f:
@@ -132,8 +138,9 @@ def run_batch(
 
             try:
                 run_voxel_masking(mask_glb, prompt_render_dir)
-                # 每个样本用独立但确定的种子，保证单个样本可复现，且不同样本间互不干扰
-                set_seed(args_seed + hash(f"{dataset}/{object_name}/{prompt_key}") % (2**31))
+                # 所有样本统一使用显式传入的 base seed。
+                # 例如传 --seed 42，则每个样本都使用 42。
+                set_seed(args_seed)
                 run_3d_editing(
                     pipeline=pipeline,
                     render_dir=prompt_render_dir,
@@ -142,6 +149,12 @@ def run_batch(
                     is_text=False,
                     source_prompt=source_prompt,
                     target_prompt=target_prompt,
+                    soft_mask=soft_mask,
+                    soft_mask_dilation=soft_mask_dilation,
+                    soft_mask_sigma=soft_mask_sigma,
+                    slat_soft_mask=slat_soft_mask,
+                    slat_soft_mask_dilation=slat_soft_mask_dilation,
+                    slat_soft_mask_sigma=slat_soft_mask_sigma,
                 )
                 done += 1
                 print(f"  -> saved: {output_glb}")
@@ -210,6 +223,40 @@ def main():
         default=42,
         help="Base random seed for reproducibility (each sample gets a deterministic per-sample seed derived from this)",
     )
+    parser.add_argument(
+        "--soft_mask",
+        action="store_true",
+        help="Use dilation + Gaussian falloff soft mask for ST latent replacement",
+    )
+    parser.add_argument(
+        "--soft_mask_dilation",
+        type=int,
+        default=2,
+        help="3D dilation radius (in voxels) for soft mask",
+    )
+    parser.add_argument(
+        "--soft_mask_sigma",
+        type=float,
+        default=1.0,
+        help="3D Gaussian sigma (in voxels) for soft mask",
+    )
+    parser.add_argument(
+        "--slat_soft_mask",
+        action="store_true",
+        help="Use dilation + Gaussian falloff soft mask for SLAT latent/source feature blending",
+    )
+    parser.add_argument(
+        "--slat_soft_mask_dilation",
+        type=int,
+        default=2,
+        help="3D dilation radius (in voxels) for SLAT soft mask",
+    )
+    parser.add_argument(
+        "--slat_soft_mask_sigma",
+        type=float,
+        default=1.0,
+        help="3D Gaussian sigma (in voxels) for SLAT soft mask",
+    )
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -227,6 +274,12 @@ def main():
         skip_existing=args.skip_existing,
         pipeline=pipeline,
         seed=args.seed,
+        soft_mask=args.soft_mask,
+        soft_mask_dilation=args.soft_mask_dilation,
+        soft_mask_sigma=args.soft_mask_sigma,
+        slat_soft_mask=args.slat_soft_mask,
+        slat_soft_mask_dilation=args.slat_soft_mask_dilation,
+        slat_soft_mask_sigma=args.slat_soft_mask_sigma,
     )
 
 

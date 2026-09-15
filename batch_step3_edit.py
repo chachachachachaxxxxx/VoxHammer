@@ -89,6 +89,12 @@ def run_batch_edit(
     skip_existing: bool,
     pipeline,
     seed: int = 42,
+    soft_mask: bool = False,
+    soft_mask_dilation: int = 2,
+    soft_mask_sigma: float = 1.0,
+    slat_soft_mask: bool = False,
+    slat_soft_mask_dilation: int = 2,
+    slat_soft_mask_sigma: float = 1.0,
 ):
     metadata_path = os.path.join(gt_root, "metadata.json")
     with open(metadata_path) as f:
@@ -97,16 +103,28 @@ def run_batch_edit(
     if dataset_filter:
         metadata = [m for m in metadata if m["dataset"] == dataset_filter]
 
-    total = len(metadata) * 3
+    prompt_tasks = []
+    for entry in metadata:
+        dataset = entry["dataset"]
+        object_name = entry["source_model"]
+        for prompt_idx in range(1, 4):
+            prompt_key = f"prompt_{prompt_idx}"
+            prompt_dir_gt = os.path.join(gt_root, dataset, object_name, prompt_key)
+            mask_glb = os.path.join(prompt_dir_gt, "3d_edit_region.glb")
+            if not entry.get(prompt_key) or not os.path.exists(mask_glb):
+                continue
+            prompt_tasks.append((entry, prompt_idx))
+
+    total = len(prompt_tasks)
     done = 0
     skipped = 0
     failed = []
     infer_times: list[float] = []
     batch_start = time.time()
 
-    print(f"Total editing tasks: {total} ({len(metadata)} objects × 3 prompts)")
+    print(f"Total editing tasks: {total} selected prompt(s)")
 
-    for entry in metadata:
+    for entry, prompt_idx in prompt_tasks:
         dataset = entry["dataset"]
         object_name = entry["source_model"]
         source_prompt = entry.get("source_prompt", "")
@@ -115,81 +133,87 @@ def run_batch_edit(
         features_path = os.path.join(shared_render_dir, "features.npz")
         if not os.path.exists(features_path):
             print(f"[SKIP] features not found (run step1+step2 first): {shared_render_dir}")
-            for i in range(1, 4):
-                failed.append(f"{dataset}/{object_name}/prompt_{i}")
+            failed.append(f"{dataset}/{object_name}/prompt_{prompt_idx}")
             continue
 
-        for prompt_idx in range(1, 4):
-            prompt_key = f"prompt_{prompt_idx}"
-            target_prompt = entry.get(prompt_key, "")
+        prompt_key = f"prompt_{prompt_idx}"
+        target_prompt = entry.get(prompt_key, "")
 
-            prompt_dir_gt = os.path.join(gt_root, dataset, object_name, prompt_key)
-            mask_glb = os.path.join(prompt_dir_gt, "3d_edit_region.glb")
-            image_dir = prompt_dir_gt
+        prompt_dir_gt = os.path.join(gt_root, dataset, object_name, prompt_key)
+        mask_glb = os.path.join(prompt_dir_gt, "3d_edit_region.glb")
+        image_dir = prompt_dir_gt
 
-            output_glb = os.path.join(output_dir, dataset, object_name, prompt_key, "edit.glb")
+        output_glb = os.path.join(output_dir, dataset, object_name, prompt_key, "edit.glb")
 
-            if skip_existing and os.path.exists(output_glb):
-                print(f"[SKIP] already exists: {output_glb}")
-                done += 1
-                skipped += 1
-                continue
+        if skip_existing and os.path.exists(output_glb):
+            print(f"[SKIP] already exists: {output_glb}")
+            done += 1
+            skipped += 1
+            continue
 
-            if not os.path.exists(mask_glb):
-                print(f"[SKIP] mask not found: {mask_glb}")
-                continue
+        if not os.path.exists(mask_glb):
+            print(f"[SKIP] mask not found: {mask_glb}")
+            continue
 
-            os.makedirs(os.path.dirname(output_glb), exist_ok=True)
+        os.makedirs(os.path.dirname(output_glb), exist_ok=True)
 
-            prompt_render_dir = os.path.join(render_cache, dataset, object_name, prompt_key)
-            setup_prompt_render_dir(shared_render_dir, prompt_render_dir)
+        prompt_render_dir = os.path.join(render_cache, dataset, object_name, prompt_key)
+        setup_prompt_render_dir(shared_render_dir, prompt_render_dir)
 
-            print(f"\n[{done+1}/{total}] {dataset}/{object_name}/{prompt_key}")
-            print(f"  target_prompt: {target_prompt}")
+        print(f"\n[{done+1}/{total}] {dataset}/{object_name}/{prompt_key}")
+        print(f"  target_prompt: {target_prompt}")
 
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.reset_peak_memory_stats()
-                t0 = time.time()
-                run_voxel_masking(mask_glb, prompt_render_dir)
-                set_seed(seed + hash(f"{dataset}/{object_name}/{prompt_key}") % (2**31))
-                run_3d_editing(
-                    pipeline=pipeline,
-                    render_dir=prompt_render_dir,
-                    output_path=output_glb,
-                    image_dir=image_dir,
-                    is_text=False,
-                    source_prompt=source_prompt,
-                    target_prompt=target_prompt,
-                )
-                elapsed = time.time() - t0
-                infer_times.append(elapsed)
-                done += 1
-                print(f"  -> saved: {output_glb}  ({elapsed:.1f}s)")
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            t0 = time.time()
+            run_voxel_masking(mask_glb, prompt_render_dir)
+            # Keep every prompt on the same explicit seed instead of deriving
+            # a per-sample offset. When --seed 42 is passed, each sample uses 42.
+            set_seed(seed)
+            run_3d_editing(
+                pipeline=pipeline,
+                render_dir=prompt_render_dir,
+                output_path=output_glb,
+                image_dir=image_dir,
+                is_text=False,
+                source_prompt=source_prompt,
+                target_prompt=target_prompt,
+                soft_mask=soft_mask,
+                soft_mask_dilation=soft_mask_dilation,
+                soft_mask_sigma=soft_mask_sigma,
+                slat_soft_mask=slat_soft_mask,
+                slat_soft_mask_dilation=slat_soft_mask_dilation,
+                slat_soft_mask_sigma=slat_soft_mask_sigma,
+            )
+            elapsed = time.time() - t0
+            infer_times.append(elapsed)
+            done += 1
+            print(f"  -> saved: {output_glb}  ({elapsed:.1f}s)")
 
-                remaining = total - done - len(failed)
-                if remaining > 0 and infer_times:
-                    avg = sum(infer_times) / len(infer_times)
-                    eta_sec = avg * remaining
-                    h, m, s = int(eta_sec // 3600), int(eta_sec % 3600 // 60), int(eta_sec % 60)
-                    wall = time.time() - batch_start
-                    wall_h, wall_m, wall_s = int(wall // 3600), int(wall % 3600 // 60), int(wall % 60)
-                    print(f"  [进度] 完成 {done}/{total} (跳过 {skipped})  "
-                          f"平均 {avg:.1f}s/个  "
-                          f"已用 {wall_h:02d}:{wall_m:02d}:{wall_s:02d}  "
-                          f"预计剩余 {h:02d}:{m:02d}:{s:02d}")
-            except Exception as e:
-                print(f"[ERROR] {dataset}/ {object_name}/ {prompt_key}: {e}")
-                traceback.print_exc()
-                failed.append(f"{dataset}/{object_name}/{prompt_key}")
-            finally:
-                mem_stats_before = format_cuda_memory()
-                cleanup_after_task()
-                if mem_stats_before:
-                    print(f"  [清理前] {mem_stats_before}")
-                    mem_stats_after = format_cuda_memory()
-                    if mem_stats_after:
-                        print(f"  [清理后] {mem_stats_after}")
+            remaining = total - done - len(failed)
+            if remaining > 0 and infer_times:
+                avg = sum(infer_times) / len(infer_times)
+                eta_sec = avg * remaining
+                h, m, s = int(eta_sec // 3600), int(eta_sec % 3600 // 60), int(eta_sec % 60)
+                wall = time.time() - batch_start
+                wall_h, wall_m, wall_s = int(wall // 3600), int(wall % 3600 // 60), int(wall % 60)
+                print(f"  [进度] 完成 {done}/{total} (跳过 {skipped})  "
+                      f"平均 {avg:.1f}s/个  "
+                      f"已用 {wall_h:02d}:{wall_m:02d}:{wall_s:02d}  "
+                      f"预计剩余 {h:02d}:{m:02d}:{s:02d}")
+        except Exception as e:
+            print(f"[ERROR] {dataset}/ {object_name}/ {prompt_key}: {e}")
+            traceback.print_exc()
+            failed.append(f"{dataset}/{object_name}/{prompt_key}")
+        finally:
+            mem_stats_before = format_cuda_memory()
+            cleanup_after_task()
+            if mem_stats_before:
+                print(f"  [清理前] {mem_stats_before}")
+                mem_stats_after = format_cuda_memory()
+                if mem_stats_after:
+                    print(f"  [清理后] {mem_stats_after}")
 
     total_wall = time.time() - batch_start
     tw_h, tw_m, tw_s = int(total_wall // 3600), int(total_wall % 3600 // 60), int(total_wall % 60)
@@ -238,6 +262,12 @@ def main():
     parser.add_argument("--skip_existing", action="store_true", default=True)
     parser.add_argument("--no_skip_existing", dest="skip_existing", action="store_false")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--soft_mask", action="store_true", help="Use dilation + Gaussian falloff soft mask for ST latent replacement")
+    parser.add_argument("--soft_mask_dilation", type=int, default=2, help="3D dilation radius (in voxels) for soft mask")
+    parser.add_argument("--soft_mask_sigma", type=float, default=1.0, help="3D Gaussian sigma (in voxels) for soft mask")
+    parser.add_argument("--slat_soft_mask", action="store_true", help="Use dilation + Gaussian falloff soft mask for SLAT latent/source feature blending")
+    parser.add_argument("--slat_soft_mask_dilation", type=int, default=2, help="3D dilation radius (in voxels) for SLAT soft mask")
+    parser.add_argument("--slat_soft_mask_sigma", type=float, default=1.0, help="3D Gaussian sigma (in voxels) for SLAT soft mask")
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -255,6 +285,12 @@ def main():
         skip_existing=args.skip_existing,
         pipeline=pipeline,
         seed=args.seed,
+        soft_mask=args.soft_mask,
+        soft_mask_dilation=args.soft_mask_dilation,
+        soft_mask_sigma=args.soft_mask_sigma,
+        slat_soft_mask=args.slat_soft_mask,
+        slat_soft_mask_dilation=args.slat_soft_mask_dilation,
+        slat_soft_mask_sigma=args.slat_soft_mask_sigma,
     )
 
 

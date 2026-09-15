@@ -40,6 +40,46 @@ from trellis.pipelines.samplers.flow_euler import FlowEulerGuidanceIntervalSampl
 # 数据加载与预处理工具函数
 ##############################################################################
 
+
+def _debug_dump_root():
+    raw_path = os.environ.get("VOXHAMMER_DEBUG_DUMP_DIR")
+    if not raw_path:
+        return None
+    return os.path.abspath(os.path.expanduser(raw_path))
+
+
+def _serialize_debug_value(value):
+    if value is None:
+        return None
+    if torch.is_tensor(value):
+        return value.detach().cpu()
+    if hasattr(value, "coords") and hasattr(value, "feats"):
+        payload = {
+            "coords": value.coords.detach().cpu(),
+            "feats": value.feats.detach().cpu(),
+        }
+        if hasattr(value, "shape"):
+            try:
+                payload["shape"] = tuple(int(dim) for dim in value.shape)
+            except Exception:
+                pass
+        return payload
+    if isinstance(value, dict):
+        return {str(key): _serialize_debug_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_debug_value(item) for item in value]
+    return value
+
+
+def _maybe_debug_dump_tensor(name, value):
+    root = _debug_dump_root()
+    if root is None:
+        return
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, f"{name}.pt")
+    torch.save(_serialize_debug_value(value), path)
+    print(f"[DEBUG] saved {name} -> {path}")
+
 def ply_to_coords(ply_path):
     """读取PLY文件中的顶点坐标，映射到 64^3 体素网格的整数坐标。"""
     position = utils3d.io.read_ply(ply_path)[0]
@@ -66,8 +106,40 @@ def feats_to_slat(pipeline, feats_path):
     slat = feats_encoder(feats_tensor, sample_posterior=False)
     return slat
 
-def image_rgb(img_path):
-    """读取图像并确保输出为RGB模式（RGBA图像会合成到白色背景上）。"""
+def composite_rgb_from_rgba(image, background="black"):
+    """将 RGBA 图像合成到纯色背景上。"""
+    rgba = np.asarray(image.convert("RGBA")).astype(np.float32) / 255.0
+    rgb = rgba[:, :, :3]
+    alpha = rgba[:, :, 3:4]
+
+    if background == "white":
+        bg_color = 1.0
+    elif background == "black":
+        bg_color = 0.0
+    else:
+        raise ValueError(f"background must be 'white' or 'black', got {background}")
+
+    composited = rgb * alpha + bg_color * (1.0 - alpha)
+    return Image.fromarray((composited * 255).astype(np.uint8), mode="RGB")
+
+
+def prepare_rgb_for_rembg(image):
+    """与仓内 voxhammer-style 预处理一致的 rembg 输入准备。"""
+    if image.mode == "RGBA":
+        return composite_rgb_from_rgba(image, background="white")
+    return image.convert("RGB")
+
+
+def scale_image(image, scale, resample):
+    if abs(scale - 1.0) < 1e-8:
+        return image
+    new_w = max(1, int(round(image.width * scale)))
+    new_h = max(1, int(round(image.height * scale)))
+    return image.resize((new_w, new_h), resample)
+
+
+def image_rgb_original(img_path):
+    """读取图像并确保输出为 RGB 模式（原始实现）。"""
     image = Image.open(img_path)
     if image.mode == "RGB":
         image_rgb = image
@@ -78,20 +150,41 @@ def image_rgb(img_path):
         image_rgb = background
     return image_rgb
 
+
+def image_rgb_aligned(img_path):
+    """读取图像并确保输出为与仓内对齐的 rembg 白底 RGB。"""
+    return prepare_rgb_for_rembg(Image.open(img_path))
+
+
+def image_rgb(img_path):
+    """保留原函数名，默认走原始实现。"""
+    return image_rgb_original(img_path)
+
 def get_process_rss_gib():
     """返回当前进程的 RSS（GiB），用于观察系统内存占用。"""
     process = psutil.Process(os.getpid())
     return process.memory_info().rss / 1024**3
 
-def preprocess_image(pipeline, img_src_path, img_tgt_path, img_mask_path):
-    """预处理源图像、目标编辑图像和2D掩码。
-    
-    对源图和目标图进行背景去除(rembg)，基于二者的联合边界框进行
-    居中裁剪并缩放到 518×518（DINOv2 输入尺寸），最后用alpha通道
-    将背景区域置零。
-    """
-    img_src = image_rgb(img_src_path)
-    img_tgt = image_rgb(img_tgt_path)
+def export_sparse_voxel_coords(coords, output_dir, stem="ss_tgt"):
+    """导出稀疏体素坐标为整数坐标数组和PLY点云。"""
+    os.makedirs(output_dir, exist_ok=True)
+    coords_cpu = coords.detach().cpu().contiguous()
+    np.save(os.path.join(output_dir, f"{stem}_coords.npy"), coords_cpu.numpy())
+
+    if coords_cpu.shape[1] == 4:
+        xyz = coords_cpu[:, 1:4].numpy()
+    elif coords_cpu.shape[1] == 3:
+        xyz = coords_cpu.numpy()
+    else:
+        raise ValueError(f"Expected coords with 3 or 4 columns, got shape {tuple(coords_cpu.shape)}")
+
+    vertices = (xyz.astype(np.float32) + 0.5) / 64.0 - 0.5
+    utils3d.io.write_ply(os.path.join(output_dir, f"{stem}_voxels.ply"), vertices)
+
+def preprocess_image_original(pipeline, img_src_path, img_tgt_path, img_mask_path):
+    """原始 VoxHammer 预处理实现。"""
+    img_src = image_rgb_original(img_src_path)
+    img_tgt = image_rgb_original(img_tgt_path)
     img_mask = Image.open(img_mask_path).convert("L")
     max_size = max(img_src.size)
     scale = min(1, 1024 / max_size)
@@ -134,16 +227,147 @@ def preprocess_image(pipeline, img_src_path, img_tgt_path, img_mask_path):
     pre_img_tgt = Image.fromarray((pre_img_tgt * 255).astype(np.uint8))
     return pre_img_src, pre_img_tgt, pre_img_mask
 
+
+def preprocess_image_aligned(pipeline, img_src_path, img_tgt_path, img_mask_path):
+    """与仓内 voxhammer-style 对齐的增量预处理分支。"""
+    img_src = image_rgb_aligned(img_src_path)
+    img_tgt = image_rgb_aligned(img_tgt_path)
+    img_mask = Image.open(img_mask_path).convert("L")
+    max_size = max(img_src.size)
+    scale = min(1.0, 1024.0 / float(max_size))
+    img_src = scale_image(img_src, scale, Image.Resampling.LANCZOS)
+    img_tgt = scale_image(img_tgt, scale, Image.Resampling.LANCZOS)
+    img_mask = scale_image(img_mask, scale, Image.Resampling.LANCZOS)
+    if getattr(pipeline, "rembg_session", None) is None:
+        pipeline.rembg_session = rembg.new_session("u2net")
+    pre_img_src = rembg.remove(img_src, session=pipeline.rembg_session).convert("RGBA")
+    pre_img_tgt = rembg.remove(img_tgt, session=pipeline.rembg_session).convert("RGBA")
+    pre_img_src_np = np.array(pre_img_src)
+    pre_img_tgt_np = np.array(pre_img_tgt)
+    alpha_src = pre_img_src_np[:, :, 3]
+    alpha_tgt = pre_img_tgt_np[:, :, 3]
+    bbox_src = np.argwhere(alpha_src > 0.8 * 255)
+    bbox_tgt = np.argwhere(alpha_tgt > 0.8 * 255)
+    bbox = (
+        min(np.min(bbox_src[:, 1]), np.min(bbox_tgt[:, 1])),
+        min(np.min(bbox_src[:, 0]), np.min(bbox_tgt[:, 0])),
+        max(np.max(bbox_src[:, 1]), np.max(bbox_tgt[:, 1])),
+        max(np.max(bbox_src[:, 0]), np.max(bbox_tgt[:, 0])),
+    )
+    center = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+    size = max(bbox[2] - bbox[0], bbox[3] - bbox[1])
+    size = int(size * 1.2)
+    bbox = (center[0] - size // 2, center[1] - size // 2, center[0] + size // 2, center[1] + size // 2,)
+    pre_img_src = pre_img_src.crop(bbox)
+    pre_img_tgt = pre_img_tgt.crop(bbox)
+    pre_img_mask = img_mask.crop(bbox)
+    pre_img_src = pre_img_src.resize((518, 518), Image.Resampling.LANCZOS)
+    pre_img_tgt = pre_img_tgt.resize((518, 518), Image.Resampling.LANCZOS)
+    pre_img_mask = pre_img_mask.resize((518, 518), Image.Resampling.LANCZOS)
+    pre_img_src = np.array(pre_img_src).astype(np.float32) / 255.0
+    pre_img_tgt = np.array(pre_img_tgt).astype(np.float32) / 255.0
+    pre_img_src = pre_img_src[:, :, :3] * pre_img_src[:, :, 3:4]
+    pre_img_tgt = pre_img_tgt[:, :, :3] * pre_img_tgt[:, :, 3:4]
+    pre_img_src = Image.fromarray((pre_img_src * 255).astype(np.uint8), mode="RGB")
+    pre_img_tgt = Image.fromarray((pre_img_tgt * 255).astype(np.uint8), mode="RGB")
+    return pre_img_src, pre_img_tgt, pre_img_mask
+
+
+def preprocess_image(pipeline, img_src_path, img_tgt_path, img_mask_path):
+    """预处理分发入口，默认保持原始实现不变。"""
+    variant = os.environ.get("VOXHAMMER_PREPROCESS_VARIANT", "original").strip().lower()
+    if variant == "original":
+        return preprocess_image_original(pipeline, img_src_path, img_tgt_path, img_mask_path)
+    if variant in {"aligned", "trellis_edit_aligned"}:
+        return preprocess_image_aligned(pipeline, img_src_path, img_tgt_path, img_mask_path)
+    raise ValueError(
+        "Unknown VOXHAMMER_PREPROCESS_VARIANT: "
+        f"{variant!r}. Expected 'original' or 'aligned'."
+    )
+
+def gaussian_kernel1d(sigma, dtype, device, truncate=3.0):
+    """构造归一化的一维高斯核。sigma<=0 时返回长度为1的单位核。"""
+    if sigma <= 0:
+        return torch.ones(1, dtype=dtype, device=device)
+    radius = max(1, int(truncate * sigma + 0.5))
+    x = torch.arange(-radius, radius + 1, dtype=dtype, device=device)
+    kernel = torch.exp(-(x ** 2) / (2 * sigma ** 2))
+    kernel = kernel / kernel.sum()
+    return kernel
+
+def gaussian_blur3d(mask, sigma):
+    """对 [B,C,D,H,W] 掩码做 3D Gaussian blur。"""
+    kernel_1d = gaussian_kernel1d(sigma, mask.dtype, mask.device)
+    radius = kernel_1d.shape[0] // 2
+    kernel_3d = kernel_1d[:, None, None] * kernel_1d[None, :, None] * kernel_1d[None, None, :]
+    kernel_3d = kernel_3d.view(1, 1, *kernel_3d.shape)
+    return F.conv3d(mask, kernel_3d, padding=radius)
+
+def make_soft_mask3d(mask, dilation=2, sigma=1.0):
+    """将编辑掩码从硬边界转换为 dilation + Gaussian falloff 的 soft mask。"""
+    hard_mask = mask.float()
+    if dilation > 0:
+        kernel_size = 2 * dilation + 1
+        dilated_mask = F.max_pool3d(hard_mask, kernel_size=kernel_size, stride=1, padding=dilation)
+    else:
+        dilated_mask = hard_mask
+    if sigma > 0:
+        soft_mask = gaussian_blur3d(dilated_mask, sigma)
+        # 保持原始编辑区域仍为 1，只在边界外形成平滑过渡带。
+        soft_mask = torch.maximum(hard_mask, soft_mask)
+    else:
+        soft_mask = dilated_mask
+    return soft_mask.clamp_(0.0, 1.0)
+
+def coords_to_flat_indices(coords, resolution=64):
+    """将稀疏坐标编码为一维整数索引，用于行级集合运算。"""
+    coords = coords.long()
+    if coords.shape[1] == 3:
+        return coords[:, 0] * resolution * resolution + coords[:, 1] * resolution + coords[:, 2]
+    if coords.shape[1] == 4:
+        return (
+            coords[:, 0] * resolution * resolution * resolution +
+            coords[:, 1] * resolution * resolution +
+            coords[:, 2] * resolution +
+            coords[:, 3]
+        )
+    raise ValueError(f"coords_to_flat_indices 仅支持 [...,3] 或 [...,4] 坐标，收到: {coords.shape}")
+
+def make_slat_soft_weights(coords_tgt, coords_preserve, dilation=2, sigma=1.0, resolution=64):
+    """为SLAT阶段的保留区域坐标生成 soft mask 权重。
+    
+    返回值语义与 ST 阶段一致：编辑权重=1，缓存/源特征权重=(1-weight)。
+    这里只为 preserve 坐标返回权重；edit 坐标始终保持完全可编辑。
+    """
+    if coords_preserve.shape[0] == 0:
+        return torch.zeros(0, 1, dtype=torch.float, device=coords_tgt.device)
+
+    preserve_codes = coords_to_flat_indices(coords_preserve, resolution)
+    tgt_codes = coords_to_flat_indices(coords_tgt, resolution)
+    coords_edit = coords_tgt[~torch.isin(tgt_codes, preserve_codes)]
+
+    if coords_edit.shape[0] == 0:
+        return torch.zeros(coords_preserve.shape[0], 1, dtype=torch.float, device=coords_tgt.device)
+
+    edit_mask = torch.zeros(1, 1, resolution, resolution, resolution, dtype=torch.float, device=coords_tgt.device)
+    edit_mask[:, 0, coords_edit[:, 1], coords_edit[:, 2], coords_edit[:, 3]] = 1
+    soft_mask = make_soft_mask3d(edit_mask, dilation=dilation, sigma=sigma)
+    preserve_edit_weights = soft_mask[0, 0, coords_preserve[:, 1], coords_preserve[:, 2], coords_preserve[:, 3]]
+    return preserve_edit_weights.unsqueeze(1).contiguous().float()
+
 ##############################################################################
 # 掩码构建函数 —— 论文 Sec.3.3 中编辑掩码 M^ss 和 W 的实现
 ##############################################################################
 
-def ply_to_ss_mask(coords_mask, pre_mask):
+def ply_to_ss_mask(coords_mask, pre_mask, soft_mask=False, soft_mask_dilation=2, soft_mask_sigma=1.0):
     """为ST阶段构建多级掩码。
     
     Args:
         coords_mask: 保留区域(Ωkeep)的体素坐标，即不被编辑的部分
         pre_mask: 2D图像编辑掩码（用于cross-attention的KV替换）
+        soft_mask: 是否将 M^ss 替换为 dilation + Gaussian falloff 的 soft mask
+        soft_mask_dilation: soft mask 的 3D 膨胀半径（voxel）
+        soft_mask_sigma: soft mask 的 3D Gaussian sigma（voxel）
     
     Returns:
         voxel_mask:       [1,1,64,64,64] 体素级掩码，保留=0，编辑=1
@@ -161,23 +385,30 @@ def ply_to_ss_mask(coords_mask, pre_mask):
     voxel_mask = voxel_mask.cuda()
 
     # 潜在空间掩码 M^ss：从 64^3 体素空间下采样到 16^3 潜在空间
-    # 第一次 patchify: 64→32, 将相邻2个体素合并为1个patch, 产生8个通道
-    ss_latent_mask = voxel_mask.reshape(1, 1, 32, 2, 32, 2, 32, 2)
-    ss_latent_mask = ss_latent_mask.permute(0, 1, 3, 5, 7, 2, 4, 6)
-    ss_latent_mask = ss_latent_mask.reshape(1, 8, 32, 32, 32)
-    # 第二次 patchify: 32→16, 再合并, 产生64个通道
-    ss_latent_mask = ss_latent_mask.reshape(1, 8, 16, 2, 16, 2, 16, 2)
-    ss_latent_mask = ss_latent_mask.permute(0, 1, 3, 5, 7, 2, 4, 6)
-    ss_latent_mask = ss_latent_mask.reshape(1, 64, 16, 16, 16)
+    # 默认保持原论文中的硬掩码逻辑；可选替换为 dilation + Gaussian falloff soft mask。
+    ss_latent_mask_hard = voxel_mask.reshape(1, 1, 32, 2, 32, 2, 32, 2)
+    ss_latent_mask_hard = ss_latent_mask_hard.permute(0, 1, 3, 5, 7, 2, 4, 6)
+    ss_latent_mask_hard = ss_latent_mask_hard.reshape(1, 8, 32, 32, 32)
+    ss_latent_mask_hard = ss_latent_mask_hard.reshape(1, 8, 16, 2, 16, 2, 16, 2)
+    ss_latent_mask_hard = ss_latent_mask_hard.permute(0, 1, 3, 5, 7, 2, 4, 6)
+    ss_latent_mask_hard = ss_latent_mask_hard.reshape(1, 64, 16, 16, 16)
     # 只有patch内所有体素都是编辑区域(=1)时, 该patch才标记为编辑;
     # 只要有任一保留体素(=0), 该patch即为保留(=0)
-    ss_latent_mask = ss_latent_mask.all(dim=1, keepdim=True)
-    ss_latent_mask = ss_latent_mask.repeat(1, 8, 1, 1, 1).contiguous().float().cuda()
+    ss_latent_mask_hard = ss_latent_mask_hard.all(dim=1, keepdim=True)
+    ss_latent_mask_hard = ss_latent_mask_hard.repeat(1, 8, 1, 1, 1).contiguous().float().cuda()
+    if soft_mask:
+        voxel_mask_soft = make_soft_mask3d(voxel_mask, dilation=soft_mask_dilation, sigma=soft_mask_sigma)
+        # 64→16 的 soft 下采样直接用平均池化，保留 [0,1] 连续权重。
+        ss_latent_mask = F.avg_pool3d(voxel_mask_soft, kernel_size=4, stride=4)
+        ss_latent_mask = ss_latent_mask.repeat(1, 8, 1, 1, 1).contiguous().float()
+    else:
+        ss_latent_mask = ss_latent_mask_hard
 
     # Self-attention KV掩码 W^self: 从潜在空间掩码展平为注意力维度
+    # soft_mask 仅作用于 M^ss；W 仍保持原始硬掩码实现，避免改变 KV replacement 语义。
     # 形状变换: [1,8,16,16,16] → [1,8,4096] → [1,4096,8] → all → [1,4096,1]
     # → repeat → [1,4096,1024] → reshape 为 [1,16,4096,64] (num_heads=16, head_dim=64)
-    ss_self_kv_mask = ss_latent_mask.reshape(1, 8, -1)
+    ss_self_kv_mask = ss_latent_mask_hard.reshape(1, 8, -1)
     ss_self_kv_mask = ss_self_kv_mask.permute(0, 2, 1)
     ss_self_kv_mask = ss_self_kv_mask.all(dim=2, keepdim=True)
     ss_self_kv_mask = ss_self_kv_mask.repeat(1, 1, 1024)
@@ -571,7 +802,8 @@ class InversionFlowEulerGuidanceIntervalSampler(FlowEulerGuidanceIntervalSampler
             stage: 1=ST阶段(密集体素), 2=SLAT阶段(稀疏体素)
             noise: 反转时为编码后的潜在/SLAT, 编辑时为反转得到的终端噪声
             latent: 反转时缓存的每步潜在字典 (编辑模式传入)
-            latent_mask: ST阶段为二值掩码张量, SLAT阶段为保留区域坐标
+            latent_mask: ST阶段为二值/soft掩码张量；
+                         SLAT阶段为保留区域坐标，或 {"coords", "edit_weights"} 字典
             kv: 反转时缓存的每步KV字典 (编辑模式传入)
         """
         steps = 25
@@ -601,6 +833,12 @@ class InversionFlowEulerGuidanceIntervalSampler(FlowEulerGuidanceIntervalSampler
         else:
             desc = "Sampling"
 
+        slat_latent_mask_coords = latent_mask
+        slat_latent_edit_weights = None
+        if stage == 2 and isinstance(latent_mask, dict):
+            slat_latent_mask_coords = latent_mask["coords"]
+            slat_latent_edit_weights = latent_mask.get("edit_weights")
+
         t_pairs = list((t_seq[i], t_seq[i + 1]) for i in range(steps))
         for t_curr, t_prev in tqdm(t_pairs, desc=desc, disable=False):
             if inverse_bool:
@@ -614,14 +852,20 @@ class InversionFlowEulerGuidanceIntervalSampler(FlowEulerGuidanceIntervalSampler
                     sample = sample * latent_mask + latent[f"{t_latent}"].cuda() * (1 - latent_mask)
                 elif stage == 2:
                     # SLAT阶段 —— 论文公式(5): ∀u∈Ωkeep: z_t[u] ← ẑ_t[u]
-                    # 通过坐标匹配找到保留区域对应位置，逐点替换特征
-                    if latent_mask.shape[0] != 0 and latent:
-                        match_1 = (sample.coords.unsqueeze(1) == latent_mask.unsqueeze(0)).all(dim=-1)
-                        match_2 = (latent[f"{t_latent}"].coords.cuda().unsqueeze(1) == latent_mask.unsqueeze(0)).all(dim=-1)
+                    # 可选 soft mask：对保留区域边界做 current/cached 的连续混合。
+                    if slat_latent_mask_coords.shape[0] != 0 and latent:
+                        match_1 = (sample.coords.unsqueeze(1) == slat_latent_mask_coords.unsqueeze(0)).all(dim=-1)
+                        match_2 = (latent[f"{t_latent}"].coords.cuda().unsqueeze(1) == slat_latent_mask_coords.unsqueeze(0)).all(dim=-1)
                         idx_1 = match_1.float().argmax(0)
                         idx_2 = match_2.float().argmax(0)
                         feats = sample.feats.clone()
-                        feats[idx_1] = latent[f"{t_latent}"].feats.cuda()[idx_2]
+                        cached_feats = latent[f"{t_latent}"].feats.cuda()[idx_2]
+                        if slat_latent_edit_weights is None:
+                            feats[idx_1] = cached_feats
+                        else:
+                            current_feats = feats[idx_1].clone()
+                            edit_weights = slat_latent_edit_weights.to(device=feats.device, dtype=feats.dtype)
+                            feats[idx_1] = current_feats * edit_weights + cached_feats * (1 - edit_weights)
                         sample = sample.replace(feats)
             # 执行一步采样（Taylor改进的Euler更新）
             sample = self.sample_once(model, sample, t_curr, t_prev, cond, cfg_strength, kv, self_kv_mask, cross_kv_mask, t_latent, is_text)
@@ -651,6 +895,8 @@ def sample_sparse_structure_inverse(pipeline, cond_src, voxel_src, cfg_strength_
     else:
         cfg_strength = cfg_strength_stage_1_inverse
     noise, ss_latent, ss_kv = sparse_structure_sampler.sample(flow_model, stage, z_s, cond_src, cfg_strength, skip_step=skip_step, is_text=is_text)
+    _maybe_debug_dump_tensor("ss_inversion_terminal_noise", noise)
+    _maybe_debug_dump_tensor("ss_inversion_latent_cache", ss_latent)
     return noise, ss_latent, ss_kv
 
 def sample_sparse_structure_denoise(pipeline, cond_tgt, noise, voxel_src, voxel_mask, ss_latent, ss_latent_mask, ss_kv, ss_self_kv_mask, ss_cross_kv_mask, cfg_strength_stage_1_forward, skip_step, re_init, is_text):
@@ -675,9 +921,12 @@ def sample_sparse_structure_denoise(pipeline, cond_tgt, noise, voxel_src, voxel_
         noise_init = encoder(voxel_src)
     else:
         noise_init = None
+    _maybe_debug_dump_tensor("ss_denoise_initial_sample", noise)
     z_s, ss_latent, ss_kv = sparse_structure_sampler.sample(flow_model, stage, noise, cond_tgt, cfg_strength, ss_latent, ss_latent_mask, ss_kv, ss_self_kv_mask, ss_cross_kv_mask, skip_step, noise_init, is_text=is_text)
+    _maybe_debug_dump_tensor("ss_denoised_latent", z_s)
     decoder = pipeline.models["sparse_structure_decoder"]
     voxel = decoder(z_s)
+    _maybe_debug_dump_tensor("ss_decoded_voxel_raw", voxel)
     # 最终体素合并: 保留区域(mask=0)用源体素, 编辑区域(mask=1)用新生成体素
     voxel = voxel * voxel_mask + voxel_src * (1 - voxel_mask)
     return voxel
@@ -715,20 +964,51 @@ def sample_slat_inverse(pipeline, cond_src, slat_src, coords_mask, cfg_strength_
     else:
         cfg_strength = cfg_strength_stage_2_inverse
     noise, slat_latent, slat_kv = slat_sampler.sample(flow_model, stage, slat_inverse, cond_src, cfg_strength, is_text=is_text)
+    _maybe_debug_dump_tensor("slat_inversion_terminal_noise", noise)
+    _maybe_debug_dump_tensor("slat_inversion_latent_cache", slat_latent)
     return slat_latent, slat_kv
 
-def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, slat_latent, slat_kv, slat_self_kv_mask, slat_cross_kv_mask, cfg_strength_stage_2_forward, is_text):
+def sample_slat_denoise(
+    pipeline,
+    cond_tgt,
+    coords_tgt,
+    slat_src,
+    coords_mask,
+    slat_latent,
+    slat_kv,
+    slat_self_kv_mask,
+    slat_cross_kv_mask,
+    cfg_strength_stage_2_forward,
+    is_text,
+    slat_soft_mask=False,
+    slat_soft_mask_dilation=2,
+    slat_soft_mask_sigma=1.0,
+):
     """SLAT阶段去噪/编辑 —— 论文 Sec.3.3。
     
     在ST阶段确定的新稀疏结构 coords_tgt 上，以目标条件进行去噪。
     去噪过程中每步执行稀疏潜在替换(公式5)和稀疏KV替换。
-    最终将保留区域的特征替换为原始SLAT特征，确保未编辑区域的几何和纹理保真度。
+    可选 soft mask 会将保留区域边界改为平滑混合，缓解 SLAT 特征接缝。
     """
     stage = 2
     coords_mask = torch.cat([torch.zeros(coords_mask.shape[0], 1).int().cuda(), coords_mask], dim=1)
+    slat_latent_mask = coords_mask
+    slat_preserve_edit_weights = None
+    if slat_soft_mask and coords_mask.shape[0] != 0:
+        slat_preserve_edit_weights = make_slat_soft_weights(
+            coords_tgt,
+            coords_mask,
+            dilation=slat_soft_mask_dilation,
+            sigma=slat_soft_mask_sigma,
+        )
+        slat_latent_mask = {
+            "coords": coords_mask,
+            "edit_weights": slat_preserve_edit_weights,
+        }
     flow_model = pipeline.models["slat_flow_model"]
     # 在新的稀疏结构上初始化随机噪声
     noise = sp.SparseTensor(feats=torch.randn(coords_tgt.shape[0], flow_model.in_channels).to(pipeline.device), coords=coords_tgt)
+    _maybe_debug_dump_tensor("slat_denoise_initial_sample", noise)
     sigma_min = pipeline.slat_sampler.sigma_min
     slat_sampler = InversionFlowEulerGuidanceIntervalSampler(sigma_min)
     if cfg_strength_stage_2_forward is None:
@@ -741,11 +1021,13 @@ def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, s
     if not slat_kv:
         slat_self_kv_mask = None
         slat_cross_kv_mask = None
-    slat, slat_latent, slat_kv = slat_sampler.sample(flow_model, stage, noise, cond_tgt, cfg_strength, slat_latent, coords_mask, slat_kv, slat_self_kv_mask, slat_cross_kv_mask, is_text=is_text)
+    slat, slat_latent, slat_kv = slat_sampler.sample(flow_model, stage, noise, cond_tgt, cfg_strength, slat_latent, slat_latent_mask, slat_kv, slat_self_kv_mask, slat_cross_kv_mask, is_text=is_text)
+    _maybe_debug_dump_tensor("slat_denoised_normalized", slat)
     # 反归一化
     std = torch.tensor(pipeline.slat_normalization["std"], device=pipeline.device)[None]
     mean = torch.tensor(pipeline.slat_normalization["mean"], device=pipeline.device)[None]
     slat = slat * std + mean
+    _maybe_debug_dump_tensor("slat_denoised_output_pre_final_merge", slat)
 
     # 最终特征覆盖: 保留区域用原始SLAT特征替换去噪结果
     # 确保未编辑区域的几何和纹理完全保真
@@ -757,15 +1039,40 @@ def sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_mask, s
     idx_1 = match_1.float().argmax(0)
     idx_2 = match_2.float().argmax(0)
     feats = slat.feats.clone()
-    feats[idx_1] = slat_src.feats[idx_2]
+    src_feats = slat_src.feats[idx_2]
+    if slat_preserve_edit_weights is None:
+        feats[idx_1] = src_feats
+    else:
+        current_feats = feats[idx_1].clone()
+        edit_weights = slat_preserve_edit_weights.to(device=feats.device, dtype=feats.dtype)
+        feats[idx_1] = current_feats * edit_weights + src_feats * (1 - edit_weights)
     slat = slat.replace(feats)
+    _maybe_debug_dump_tensor("slat_final_output", slat)
     return slat
 
 ##############################################################################
 # 主编辑函数 —— 论文 Figure 3 所示的完整 VoxHammer 流程
 ##############################################################################
 
-def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_prompt, target_prompt, skip_step=0, re_init=False, cfg=[5.0, 6.0, 0.0, 0.0], coord_match="1d"):
+def run_edit(
+    pipeline,
+    render_dir,
+    output_path,
+    image_dir,
+    is_text,
+    source_prompt,
+    target_prompt,
+    skip_step=0,
+    re_init=False,
+    cfg=[5.0, 6.0, 0.0, 0.0],
+    coord_match="1d",
+    soft_mask=False,
+    soft_mask_dilation=2,
+    soft_mask_sigma=1.0,
+    slat_soft_mask=False,
+    slat_soft_mask_dilation=2,
+    slat_soft_mask_sigma=1.0,
+):
     """VoxHammer 3D编辑主流程。
     
     Args:
@@ -779,6 +1086,12 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
         cfg: [ST反转CFG, ST去噪CFG, SLAT反转CFG, SLAT去噪CFG]
         coord_match: 坐标匹配方式，"1d" 使用1D整数索引行级匹配（正确），
                      "elementwise" 使用逐元素 torch.isin + all(dim=1)（有bug，仅供对比）
+        soft_mask: 是否对 ST 阶段的 M^ss 启用 soft mask
+        soft_mask_dilation: soft mask 的 3D 膨胀半径（voxel）
+        soft_mask_sigma: soft mask 的 3D Gaussian sigma（voxel）
+        slat_soft_mask: 是否对 SLAT 阶段的潜在替换/最终特征覆盖启用 soft mask
+        slat_soft_mask_dilation: SLAT soft mask 的 3D 膨胀半径（voxel）
+        slat_soft_mask_sigma: SLAT soft mask 的 3D Gaussian sigma（voxel）
     """
 
     # ===== Step 0: 动态注入 forward 函数 =====
@@ -832,8 +1145,8 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
     coords_delete = ply_to_coords(ply_delete_path)
 
     if coord_match == "1d":
-        coords_delete_1d = coords_delete[:, 0].long() * 64 * 64 + coords_delete[:, 1].long() * 64 + coords_delete[:, 2].long()
-        coords_src_1d   = coords_src[:, 0].long() * 64 * 64   + coords_src[:, 1].long() * 64   + coords_src[:, 2].long()
+        coords_delete_1d = coords_to_flat_indices(coords_delete)
+        coords_src_1d = coords_to_flat_indices(coords_src)
         coords_preserve = coords_src[~torch.isin(coords_src_1d, coords_delete_1d)]
     elif coord_match == "elementwise":
         coords_preserve = coords_src[~torch.isin(coords_src, coords_delete).all(dim=1)]
@@ -845,8 +1158,8 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
         debug_dir = os.path.join(render_dir, "debug_coords")
         os.makedirs(debug_dir, exist_ok=True)
 
-        dbg_delete_1d = coords_delete[:, 0].long() * 64 * 64 + coords_delete[:, 1].long() * 64 + coords_delete[:, 2].long()
-        dbg_src_1d    = coords_src[:, 0].long() * 64 * 64   + coords_src[:, 1].long() * 64   + coords_src[:, 2].long()
+        dbg_delete_1d = coords_to_flat_indices(coords_delete)
+        dbg_src_1d = coords_to_flat_indices(coords_src)
         dbg_preserve_1d          = coords_src[~torch.isin(dbg_src_1d, dbg_delete_1d)]
         dbg_preserve_elementwise = coords_src[~torch.isin(coords_src, coords_delete).all(dim=1)]
 
@@ -861,13 +1174,22 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
         print(f"  coords_preserve (elementwise): {len(dbg_preserve_elementwise):5d} voxels")
 
     # ===== Step 2: ST阶段 —— 反转 + 编辑 =====
-    voxel_mask, ss_latent_mask, ss_self_kv_mask, cross_kv_mask = ply_to_ss_mask(coords_preserve, pre_mask)
+    voxel_mask, ss_latent_mask, ss_self_kv_mask, cross_kv_mask = ply_to_ss_mask(
+        coords_preserve,
+        pre_mask,
+        soft_mask=soft_mask,
+        soft_mask_dilation=soft_mask_dilation,
+        soft_mask_sigma=soft_mask_sigma,
+    )
     # ST反转: 源体素 → 终端噪声，缓存潜在和KV
     noise, ss_latent, ss_kv = sample_sparse_structure_inverse(pipeline, cond_src, voxel_src, cfg_strength_stage_1_inverse, skip_step, is_text)
     # ST去噪: 终端噪声 → 编辑后体素，通过掩码替换保留未编辑区域
     voxel_tgt = sample_sparse_structure_denoise(pipeline, cond_tgt, noise, voxel_src, voxel_mask, ss_latent, ss_latent_mask, ss_kv, ss_self_kv_mask, cross_kv_mask, cfg_strength_stage_1_forward, skip_step, re_init, is_text)
     # 从编辑后的体素中提取新的稀疏结构坐标
     coords_tgt = torch.argwhere(voxel_tgt > 0)[:, [0, 2, 3, 4]].int()
+    _maybe_debug_dump_tensor("ss_final_coords", coords_tgt)
+    export_sparse_voxel_coords(coords_tgt, os.path.dirname(output_path))
+    print(f"[EXPORT] ST sparse voxels saved to {os.path.dirname(output_path)}")
     print(f"[RSS] ST阶段清理前: {get_process_rss_gib():.2f} GiB")
     del noise
     del ss_latent
@@ -885,7 +1207,22 @@ def run_edit(pipeline, render_dir, output_path, image_dir, is_text, source_promp
     # SLAT反转: 保留区域SLAT → 终端噪声，缓存潜在和KV
     slat_latent, slat_kv = sample_slat_inverse(pipeline, cond_src, slat_src, coords_preserve, cfg_strength_stage_2_inverse, is_text)
     # SLAT去噪: 在新结构上去噪精细几何和纹理
-    slat_tgt = sample_slat_denoise(pipeline, cond_tgt, coords_tgt, slat_src, coords_preserve, slat_latent, slat_kv, slat_self_kv_mask, cross_kv_mask, cfg_strength_stage_2_forward, is_text)
+    slat_tgt = sample_slat_denoise(
+        pipeline,
+        cond_tgt,
+        coords_tgt,
+        slat_src,
+        coords_preserve,
+        slat_latent,
+        slat_kv,
+        slat_self_kv_mask,
+        cross_kv_mask,
+        cfg_strength_stage_2_forward,
+        is_text,
+        slat_soft_mask=slat_soft_mask,
+        slat_soft_mask_dilation=slat_soft_mask_dilation,
+        slat_soft_mask_sigma=slat_soft_mask_sigma,
+    )
     print(f"[RSS] SLAT阶段清理前: {get_process_rss_gib():.2f} GiB")
     del slat_latent
     del slat_kv
