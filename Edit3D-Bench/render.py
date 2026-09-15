@@ -335,8 +335,10 @@ def render_model(model_path: str, args) -> None:
     images_dir = create_output_dir(model_path, mode="images")
     videos_dir = create_output_dir(model_path, mode="videos")
 
-    need_images = not (args.skip_existing and images_complete(images_dir))
-    need_videos = not (args.skip_existing and videos_complete(videos_dir, args.save_video_mask))
+    need_images = (not args.skip_images) and not (args.skip_existing and images_complete(images_dir))
+    need_videos = (not args.skip_video) and not (
+        args.skip_existing and videos_complete(videos_dir, args.save_video_mask)
+    )
 
     if not need_images and not need_videos:
         print(f"[SKIP] {model_path}")
@@ -414,6 +416,8 @@ def parse_args():
         choices=["AUTO", "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", "CPU"],
     )
     parser.add_argument("--skip_existing", action="store_true")
+    parser.add_argument("--skip_images", action="store_true")
+    parser.add_argument("--skip_video", action="store_true")
     parser.add_argument("--save_video_mask", action="store_true")
     parser.add_argument("--quiet_blender", action="store_true")
     parser.add_argument("--num_shards", type=int, default=1)

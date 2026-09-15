@@ -216,7 +216,7 @@ python render.py \
 python eval_main.py \
     --gt_root /path/to/Edit3D-Bench/data \
     --pred_root /path/to/exp_comparison/your_method_name \
-    --metrics psnr ssim lpips fid dino_if fvd chamfer clip_t \
+    --metrics psnr ssim lpips fid dino_if_max dino_if_mean chamfer clip_t \
     --device cuda:0 \
     --image_size 512 512 \
     --output_dir evaluation_results
@@ -224,7 +224,7 @@ python eval_main.py \
 python eval_main.py \
     --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
     --pred_root /cache/wangxinxing/data/temp/vox_hammer_predictions \
-    --metrics psnr ssim lpips dino_if fid fvd chamfer clip_t \
+    --metrics psnr ssim lpips dino_if_max dino_if_mean fid chamfer clip_t \
     --device cuda:3 \
     --image_size 512 512 \
     --output_dir evaluation_results 
@@ -232,11 +232,18 @@ python eval_main.py \
 python eval_main.py \
     --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
     --pred_root /cache/wangxinxing/data/temp/gt_copy \
-    --metrics psnr ssim lpips dino_if fid fvd chamfer clip_t \
+    --metrics psnr ssim lpips dino_if_max dino_if_mean fid chamfer clip_t \
     --device cuda:3 \
     --image_size 512 512 \
     --output_dir evaluation_results 
 
+python eval_main.py \
+    --gt_root /cache/wangxinxing/huggingface/hub/datasets--huanngzh--Edit3D-Bench/snapshots/7ad25a53dd19e6273e9e204862fed64cb11bba33/data \
+    --pred_root /cache/wangxinxing/data/temp/vox_hammer_predictions_soft \
+    --metrics psnr ssim lpips dino_if_max dino_if_mean fid chamfer clip_t \
+    --device cuda:3 \
+    --image_size 512 512 \
+    --output_dir evaluation_results 
 ```
 
 参数说明：

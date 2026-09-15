@@ -2,6 +2,14 @@
 """
 Edit3D-Bench Evaluation System
 Integrated evaluation system for computing multiple metrics on Edit3D-Bench dataset
+
+python eval_main.py \
+    --gt_root /home/wangxinxing/code/Edit3Dpp/data \
+    --pred_root /cache/wangxinxing/data/temp/nano3d_replace\
+    --metrics psnr ssim lpips dino_if_max dino_if_mean fid chamfer clip_t \
+    --device cuda:3 \
+    --image_size 512 512 \
+    --output_dir evaluation_results_nano3d_replace
 """
 
 import argparse
@@ -71,6 +79,9 @@ class EvaluationConfig:
     # Ignore mask
     ignore_mask: bool = False
 
+    # Preservation-region buffer configuration for leakage-prone metrics.
+    mask_dilation_px: int = 5
+
 
 class EvaluationManager:
     """Evaluation manager"""
@@ -114,7 +125,15 @@ class EvaluationManager:
             )
         if "distribution" in requested_evaluators:
             evaluation_tasks.append(
-                ("distribution", data_pairs["gt_images"], data_pairs["pred_images"])
+                (
+                    "distribution",
+                    (
+                        data_pairs["gt_images"],
+                        data_pairs["pred_images"],
+                        data_pairs["image_pairs"],
+                    ),
+                    None,
+                )
             )
         if "video" in requested_evaluators:
             evaluation_tasks.append(
@@ -125,7 +144,11 @@ class EvaluationManager:
                 (
                     "geometry",
                     data_pairs["gt_models"],
-                    (data_pairs["pred_models"], data_pairs["masks"]),
+                    (
+                        data_pairs["pred_models"],
+                        data_pairs["masks"],
+                        data_pairs.get("model_ids", []),
+                    ),
                 )
             )
         if "text_alignment" in requested_evaluators:
@@ -142,6 +165,7 @@ class EvaluationManager:
                 batch_size=self.config.batch_size,
                 num_workers=self.config.num_workers,
                 ignore_mask=self.config.ignore_mask,
+                mask_dilation_px=self.config.mask_dilation_px,
             )
         elif evaluator_type == "distribution":
             return DistributionMetricsEvaluator(
@@ -149,6 +173,8 @@ class EvaluationManager:
                 image_size=self.config.image_size,
                 batch_size=self.config.batch_size,
                 num_workers=self.config.num_workers,
+                ignore_mask=self.config.ignore_mask,
+                mask_dilation_px=self.config.mask_dilation_px,
             )
         elif evaluator_type == "video":
             return VideoMetricsEvaluator(
@@ -234,7 +260,12 @@ class EvaluationManager:
                     )
                 elif evaluator_type == "distribution":
                     self.results.update(
-                        evaluator.compute(data1, data2, self.config.metrics)
+                        evaluator.compute(
+                            data1[0],
+                            data1[1],
+                            self.config.metrics,
+                            image_pairs=data1[2],
+                        )
                     )
                 elif evaluator_type == "video":
                     self.results.update(
@@ -243,7 +274,11 @@ class EvaluationManager:
                 elif evaluator_type == "geometry":
                     self.results.update(
                         evaluator.compute(
-                            data1, data2[0], data2[1], self.config.metrics
+                            data1,
+                            data2[0],
+                            data2[1],
+                            self.config.metrics,
+                            model_ids=data2[2],
                         )
                     )
                 elif evaluator_type == "text_alignment":
@@ -299,6 +334,8 @@ class EvaluationManager:
                 "metrics": self.config.metrics,
                 "device": self.config.device,
                 "image_size": self.config.image_size,
+                "ignore_mask": self.config.ignore_mask,
+                "mask_dilation_px": self.config.mask_dilation_px,
             },
             "results": {},
         }
@@ -360,9 +397,12 @@ def main():
             "psnr",
             "ssim",
             "lpips",
+            "ssim_buffered",
+            "lpips_buffered",
             "fid",
-            "dino_i",
-            "dino_if",
+            "fid_buffered",
+            "dino_if_max",
+            "dino_if_mean",
             "fvd",
             "chamfer",
             "clip_t",
@@ -397,6 +437,12 @@ def main():
         help="Maximum number of videos to process",
     )
     parser.add_argument("--ignore_mask", action="store_true", help="Ignore mask")
+    parser.add_argument(
+        "--mask_dilation_px",
+        type=int,
+        default=5,
+        help="Dilate the 2D edit mask by this many pixels before preserved-region metrics",
+    )
     # Output configuration
     parser.add_argument(
         "--output_dir",
@@ -424,6 +470,7 @@ def main():
         output_dir=args.output_dir,
         save_detailed=not args.no_detailed,
         ignore_mask=args.ignore_mask,
+        mask_dilation_px=max(args.mask_dilation_px, 0),
     )
 
     # Run evaluation

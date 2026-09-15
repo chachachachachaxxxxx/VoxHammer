@@ -373,6 +373,7 @@ class DataLoader:
             "gt_models": [],
             "pred_models": [],
             "masks": [],
+            "model_ids": [],
             "image_text_pairs": [],
         }
 
@@ -444,6 +445,7 @@ class DataLoader:
                 data["gt_models"] = [pair.gt_path for pair in model_pairs]
                 data["pred_models"] = [pair.pred_path for pair in model_pairs]
                 data["masks"] = [pair.mask_path for pair in model_pairs]
+                data["model_ids"] = [pair.id for pair in model_pairs]
             except Exception as e:
                 logger.warning(f"Failed to extract model paths: {e}")
 

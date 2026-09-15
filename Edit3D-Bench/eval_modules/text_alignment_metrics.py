@@ -220,6 +220,7 @@ class TextAlignmentMetricsEvaluator:
         )
 
         scores = []
+        score_ids = []
         processed = 0
         skipped = 0
 
@@ -232,7 +233,9 @@ class TextAlignmentMetricsEvaluator:
                 similarities = self._compute_clip_similarity_batch(
                     batch["image"], batch["text"]
                 )
-                scores.extend(similarities)
+                for sample_id, similarity in zip(batch["id"], similarities):
+                    scores.append(similarity)
+                    score_ids.append(sample_id)
                 processed += len(similarities)
             except Exception as e:
                 logger.warning(
@@ -243,11 +246,11 @@ class TextAlignmentMetricsEvaluator:
                 skipped += len(batch["id"])
                 continue
 
-        return scores, processed, skipped
+        return scores, score_ids, processed, skipped
 
     def compute_clip_t(self, image_text_pairs) -> dict:
         """Calculate CLIP-T metric"""
-        scores, processed, skipped = self._compute_clip_t_with_dataloader(
+        scores, score_ids, processed, skipped = self._compute_clip_t_with_dataloader(
             image_text_pairs
         )
 
@@ -264,6 +267,7 @@ class TextAlignmentMetricsEvaluator:
             "std": float(np.std(scores)),
             "count": len(scores),
             "all_scores": scores.tolist(),
+            "all_ids": [str(score_id) for score_id in score_ids],
         }
 
     def compute(

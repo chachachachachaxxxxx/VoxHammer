@@ -19,6 +19,7 @@ from tqdm import tqdm
 from transformers import AutoImageProcessor, Dinov2Model
 
 from .data_loader import EditInstructionSample
+from .mask_utils import build_include_mask, load_prepared_rgb_image
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class ImagePairDataset(Dataset):
         include_pil_images=False,
         return_mask=True,
         load_mask=True,
+        mask_dilation_px=0,
     ):
         self.image_pairs = image_pairs
         self.image_size = image_size
@@ -42,6 +44,7 @@ class ImagePairDataset(Dataset):
         self.include_pil_images = include_pil_images
         self.return_mask = return_mask
         self.load_mask = load_mask
+        self.mask_dilation_px = max(int(mask_dilation_px), 0)
 
     def __len__(self):
         return len(self.image_pairs)
@@ -51,19 +54,8 @@ class ImagePairDataset(Dataset):
 
         try:
             # Load images
-            img1 = Image.open(pair.gt_path)
-            if img1.mode != "RGB":
-                background = Image.new("RGBA", img1.size, (127, 127, 127, 255))
-                background.paste(img1, (0, 0), img1)
-                img1 = background.convert("RGB")
-            img1 = img1.resize((self.image_size[1], self.image_size[0]), Image.BILINEAR)
-
-            img2 = Image.open(pair.pred_path)
-            if img2.mode != "RGB":
-                background = Image.new("RGBA", img2.size, (127, 127, 127, 255))
-                background.paste(img2, (0, 0), img2)
-                img2 = background.convert("RGB")
-            img2 = img2.resize((self.image_size[1], self.image_size[0]), Image.BILINEAR)
+            img1 = load_prepared_rgb_image(pair.gt_path, self.image_size)
+            img2 = load_prepared_rgb_image(pair.pred_path, self.image_size)
 
             # Convert to tensor
             img1_tensor = self.to_tensor(img1)  # [0,1]
@@ -80,22 +72,15 @@ class ImagePairDataset(Dataset):
                 sample["img2_pil"] = img2
 
             if self.return_mask:
-                if self.load_mask:
-                    mask = Image.open(pair.mask_path).convert("L")
-                    mask = mask.resize(
-                        (self.image_size[1], self.image_size[0]), Image.NEAREST
-                    )
-                    mask_np = np.array(mask, dtype=np.uint8)
-                    include_mask = (
-                        mask_np <= 0
-                    )  # Inverted logic: only non-edited regions participate in comparison
-                else:
-                    include_mask = np.ones(self.image_size, dtype=np.float32)
-
-                if self.ignore_mask:
-                    include_mask = np.ones_like(include_mask, dtype=np.float32)
-
-                sample["include_mask"] = torch.from_numpy(include_mask.astype(np.float32))
+                include_mask = build_include_mask(
+                    pair.mask_path if self.load_mask else None,
+                    self.image_size,
+                    dilation_px=self.mask_dilation_px,
+                    ignore_mask=self.ignore_mask or not self.load_mask,
+                )
+                sample["include_mask"] = torch.from_numpy(
+                    include_mask.astype(np.float32)
+                )
 
             return sample
 
@@ -107,9 +92,15 @@ class ImagePairDataset(Dataset):
 class ImageMetricsEvaluator:
     """Image quality evaluator"""
 
-    _supported_metrics = ["psnr", "ssim", "lpips", "dino_if", "dino_i"]
-    _canonical_default_metrics = ["psnr", "ssim", "lpips", "dino_if"]
-    _metric_aliases = {"dino_i": "dino_if"}
+    _supported_metrics = ["psnr", "ssim", "lpips", "ssim_buffered", "lpips_buffered", "dino_if_max", "dino_if_mean"]
+    _canonical_default_metrics = [
+        "psnr",
+        "ssim",
+        "lpips",
+        "dino_if_max",
+        "dino_if_mean",
+    ]
+    _metric_aliases: Dict[str, str] = {}
     _dino_model_name = "facebook/dinov2-base"
 
     def __init__(
@@ -119,12 +110,14 @@ class ImageMetricsEvaluator:
         batch_size: int = 32,
         num_workers: int = 4,
         ignore_mask: bool = False,
+        mask_dilation_px: int = 0,
     ):
         self.device = device
         self.image_size = image_size
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.ignore_mask = ignore_mask
+        self.mask_dilation_px = max(int(mask_dilation_px), 0)
 
         # Initialize heavy models lazily to avoid unnecessary startup overhead.
         self.lpips_fn = None
@@ -212,11 +205,6 @@ class ImageMetricsEvaluator:
             if canonical_metric not in requested_metrics:
                 requested_metrics.append(canonical_metric)
 
-        if "dino_i" in output_to_canonical:
-            logger.warning(
-                "`dino_i` now reuses the new DINO-IF logic. Prefer `dino_if` in new runs."
-            )
-
         return requested_metrics, output_to_canonical
 
     def _prepare_rgb_image(self, image: Image.Image) -> Image.Image:
@@ -247,6 +235,40 @@ class ImageMetricsEvaluator:
         if "_" not in stem:
             return stem
         return stem.rsplit("_", 1)[-1]
+
+    def _build_metric_payload(
+        self, scores: Sequence[float], score_ids: Optional[Sequence[str]] = None
+    ) -> dict:
+        """Build a metric payload with explicit sample ids when available."""
+        if len(scores) == 0:
+            return {"mean": None, "std": None, "count": 0}
+
+        scores_array = np.array(scores)
+        payload = {
+            "mean": float(np.mean(scores_array)),
+            "std": float(np.std(scores_array)),
+            "count": len(scores_array),
+            "all_scores": scores_array.tolist(),
+        }
+        if score_ids is not None:
+            payload["all_ids"] = [str(score_id) for score_id in score_ids]
+        return payload
+
+    def _build_dino_metric_payload(
+        self,
+        *,
+        scores: Sequence[float],
+        details: Sequence[dict],
+        view_aggregation: str,
+    ) -> dict:
+        payload = self._build_metric_payload(
+            scores,
+            [str(item.get("id")) for item in details],
+        )
+        payload["details"] = list(details)
+        payload["view_aggregation"] = view_aggregation
+        payload["reference_image"] = "2d_edit.png"
+        return payload
 
     def _get_ssim_window(self, window_size: int = 11, channel: int = 3):
         """Get SSIM window with caching"""
@@ -537,14 +559,15 @@ class ImageMetricsEvaluator:
         return scores
 
     @torch.no_grad()
-    def _calculate_dino_if(
+    def _calculate_dino_if_variants(
         self, edit_instruction_samples: List[EditInstructionSample]
     ) -> Dict[str, List]:
-        """Compare `2d_edit.png` with all predicted render views and keep the best view."""
-        scores = []
+        """Compare `2d_edit.png` with all predicted render views and return max/mean variants."""
+        max_scores = []
+        mean_scores = []
         details = []
 
-        for sample in tqdm(edit_instruction_samples, desc="Computing dino_if"):
+        for sample in tqdm(edit_instruction_samples, desc="Computing dino_if variants"):
             try:
                 reference_image = self._load_prepared_pil(sample.reference_path)
                 pred_images = [
@@ -566,12 +589,14 @@ class ImageMetricsEvaluator:
                 mean_value = float(similarities.mean().item())
                 best_view_path = sample.pred_paths[best_view_index]
 
-                scores.append(best_value)
+                max_scores.append(best_value)
+                mean_scores.append(mean_value)
                 details.append(
                     {
                         "id": sample.id,
-                        "score": best_value,
-                        "mean_view_score": mean_value,
+                        "score_max": best_value,
+                        "score_mean": mean_value,
+                        "best_view_score": best_value,
                         "best_view_id": self._extract_view_id(best_view_path),
                         "best_view_path": best_view_path,
                         "num_views": len(sample.pred_paths),
@@ -580,14 +605,27 @@ class ImageMetricsEvaluator:
                 )
             except Exception as exc:
                 logger.warning(
-                    "Failed to compute dino_if for %s: %s", sample.id, exc
+                    "Failed to compute dino_if variants for %s: %s", sample.id, exc
                 )
 
-        return {"scores": scores, "details": details}
+        return {
+            "max_scores": max_scores,
+            "mean_scores": mean_scores,
+            "details": details,
+        }
 
-    def _compute_metrics_with_dataloader(self, image_pairs, metrics_to_compute):
-        """Calculate metrics using DataLoader"""
-        return_mask = bool({"psnr", "ssim", "lpips"} & set(metrics_to_compute))
+    def _compute_metrics_with_dataloader(
+        self,
+        image_pairs,
+        metrics_to_compute,
+        *,
+        mask_dilation_px: int = 0,
+    ):
+        """Calculate metrics using DataLoader."""
+        return_mask = bool(
+            {"psnr", "ssim", "lpips", "ssim_buffered", "lpips_buffered"}
+            & set(metrics_to_compute)
+        )
 
         # Create dataset
         dataset = ImagePairDataset(
@@ -596,6 +634,7 @@ class ImageMetricsEvaluator:
             self.ignore_mask,
             return_mask=return_mask,
             load_mask=return_mask and not self.ignore_mask,
+            mask_dilation_px=mask_dilation_px,
         )
 
         # Create data loader
@@ -609,6 +648,7 @@ class ImageMetricsEvaluator:
         )
 
         scores = {metric: [] for metric in metrics_to_compute}
+        score_ids = {metric: [] for metric in metrics_to_compute}
         processed = 0
         skipped = 0
 
@@ -619,36 +659,59 @@ class ImageMetricsEvaluator:
                 skipped += self.batch_size
                 continue
 
-            # Calculate PSNR
             if "psnr" in metrics_to_compute:
-                for psnr in self._calculate_psnr_batch_torch(
-                    batch["img1"], batch["img2"], batch["include_mask"]
+                for sample_id, psnr in zip(
+                    batch["id"],
+                    self._calculate_psnr_batch_torch(
+                        batch["img1"], batch["img2"], batch["include_mask"]
+                    ),
                 ):
                     if psnr is not None:
                         scores["psnr"].append(psnr)
+                        score_ids["psnr"].append(sample_id)
                         processed += 1
                     else:
                         skipped += 1
 
-            # Calculate SSIM
-            if "ssim" in metrics_to_compute:
-                for ssim in self._calculate_ssim_batch_torch(
-                    batch["img1"], batch["img2"], batch["include_mask"]
+            ssim_metric_names = [
+                metric_name
+                for metric_name in ("ssim", "ssim_buffered")
+                if metric_name in metrics_to_compute
+            ]
+            if ssim_metric_names:
+                for sample_id, ssim in zip(
+                    batch["id"],
+                    self._calculate_ssim_batch_torch(
+                        batch["img1"], batch["img2"], batch["include_mask"]
+                    ),
                 ):
-                    if ssim is not None:
-                        scores["ssim"].append(ssim)
+                    if ssim is None:
+                        continue
+                    for metric_name in ssim_metric_names:
+                        scores[metric_name].append(ssim)
+                        score_ids[metric_name].append(sample_id)
 
-            # Calculate LPIPS
-            if "lpips" in metrics_to_compute:
-                for lpips_score in self._calculate_lpips_batch_masked(
-                    batch["img1"],
-                    batch["img2"],
-                    batch["include_mask"].unsqueeze(1),
+            lpips_metric_names = [
+                metric_name
+                for metric_name in ("lpips", "lpips_buffered")
+                if metric_name in metrics_to_compute
+            ]
+            if lpips_metric_names:
+                for sample_id, lpips_score in zip(
+                    batch["id"],
+                    self._calculate_lpips_batch_masked(
+                        batch["img1"],
+                        batch["img2"],
+                        batch["include_mask"].unsqueeze(1),
+                    ),
                 ):
-                    if lpips_score is not None:
-                        scores["lpips"].append(lpips_score)
+                    if lpips_score is None:
+                        continue
+                    for metric_name in lpips_metric_names:
+                        scores[metric_name].append(lpips_score)
+                        score_ids[metric_name].append(sample_id)
 
-        return scores, processed, skipped
+        return scores, score_ids, processed, skipped
 
     def _collate_fn(self, batch):
         """Custom collate function to handle None values"""
@@ -680,12 +743,22 @@ class ImageMetricsEvaluator:
             metrics_to_compute
         )
         pair_metrics = [
-            metric for metric in requested_metrics if metric in {"psnr", "ssim", "lpips"}
+            metric
+            for metric in requested_metrics
+            if metric in {"psnr", "ssim", "lpips", "ssim_buffered", "lpips_buffered"}
+        ]
+        base_pair_metrics = [
+            metric for metric in pair_metrics if metric in {"psnr", "ssim", "lpips"}
+        ]
+        buffered_pair_metrics = [
+            metric
+            for metric in pair_metrics
+            if metric in {"ssim_buffered", "lpips_buffered"}
         ]
 
-        if "lpips" in pair_metrics:
+        if {"lpips", "lpips_buffered"} & set(pair_metrics):
             self._ensure_lpips_loaded()
-        if "dino_if" in requested_metrics:
+        if {"dino_if_max", "dino_if_mean"} & set(requested_metrics):
             self._ensure_dino_loaded()
 
         logger.info(
@@ -697,50 +770,49 @@ class ImageMetricsEvaluator:
 
         canonical_results = {}
 
-        if pair_metrics:
-            scores, processed, skipped = self._compute_metrics_with_dataloader(
-                image_pairs, pair_metrics
+        if base_pair_metrics:
+            scores, score_ids, processed, skipped = self._compute_metrics_with_dataloader(
+                image_pairs,
+                base_pair_metrics,
+                mask_dilation_px=0,
             )
-
-            for metric in pair_metrics:
-                if len(scores[metric]) == 0:
-                    canonical_results[metric] = {"mean": None, "std": None, "count": 0}
-                else:
-                    scores_array = np.array(scores[metric])
-                    canonical_results[metric] = {
-                        "mean": float(np.mean(scores_array)),
-                        "std": float(np.std(scores_array)),
-                        "count": len(scores_array),
-                        "all_scores": scores_array.tolist(),
-                    }
+            for metric in base_pair_metrics:
+                canonical_results[metric] = self._build_metric_payload(
+                    scores[metric], score_ids[metric]
+                )
         else:
             processed = 0
             skipped = 0
 
-        if "dino_if" in requested_metrics:
-            dino_if_payload = self._calculate_dino_if(edit_instruction_samples or [])
-            dino_if_scores = dino_if_payload["scores"]
+        if buffered_pair_metrics:
+            buffered_scores, buffered_score_ids, _, _ = self._compute_metrics_with_dataloader(
+                image_pairs,
+                buffered_pair_metrics,
+                mask_dilation_px=self.mask_dilation_px,
+            )
+            for metric in buffered_pair_metrics:
+                canonical_results[metric] = self._build_metric_payload(
+                    buffered_scores[metric], buffered_score_ids[metric]
+                )
+
+        if {"dino_if_max", "dino_if_mean"} & set(requested_metrics):
+            dino_if_payload = self._calculate_dino_if_variants(
+                edit_instruction_samples or []
+            )
             dino_if_details = dino_if_payload["details"]
 
-            if len(dino_if_scores) == 0:
-                canonical_results["dino_if"] = {
-                    "mean": None,
-                    "std": None,
-                    "count": 0,
-                    "view_aggregation": "max",
-                    "reference_image": "2d_edit.png",
-                }
-            else:
-                dino_if_array = np.array(dino_if_scores)
-                canonical_results["dino_if"] = {
-                    "mean": float(np.mean(dino_if_array)),
-                    "std": float(np.std(dino_if_array)),
-                    "count": len(dino_if_array),
-                    "all_scores": dino_if_array.tolist(),
-                    "details": dino_if_details,
-                    "view_aggregation": "max",
-                    "reference_image": "2d_edit.png",
-                }
+            if "dino_if_max" in requested_metrics:
+                canonical_results["dino_if_max"] = self._build_dino_metric_payload(
+                    scores=dino_if_payload["max_scores"],
+                    details=dino_if_details,
+                    view_aggregation="max",
+                )
+            if "dino_if_mean" in requested_metrics:
+                canonical_results["dino_if_mean"] = self._build_dino_metric_payload(
+                    scores=dino_if_payload["mean_scores"],
+                    details=dino_if_details,
+                    view_aggregation="mean",
+                )
 
         results = {}
         for metric, canonical_metric in output_to_canonical.items():
